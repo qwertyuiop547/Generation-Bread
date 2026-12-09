@@ -25,6 +25,10 @@ const nextConfig: NextConfig = {
         protocol: "https",
         hostname: "**.onrender.com",
       },
+      {
+        protocol: "https",
+        hostname: "**.up.railway.app",
+      },
     ],
   },
   async headers() {
@@ -35,7 +39,16 @@ const nextConfig: NextConfig = {
         headers: [
           {
             key: "Cache-Control",
-            value: "private, no-cache, no-store, must-revalidate",
+            value: "public, max-age=2592000",
+          },
+        ],
+      },
+      {
+        source: "/images/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=2592000",
           },
         ],
       },

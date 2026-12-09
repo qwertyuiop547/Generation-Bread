@@ -1,6 +1,13 @@
 import type { Metadata, Viewport } from "next";
+import { Antonio } from "next/font/google";
 import "./globals.css";
 import Providers from "./providers";
+
+const antonio = Antonio({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-antonio",
+});
 
 export const metadata: Metadata = {
   title: "Generation Bread",
@@ -29,7 +36,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" data-theme="warm" suppressHydrationWarning>
+    <html lang="en" data-theme="warm" suppressHydrationWarning className={antonio.variable}>
       <head>
         <script
           dangerouslySetInnerHTML={{

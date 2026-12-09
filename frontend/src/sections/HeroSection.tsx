@@ -12,8 +12,12 @@ import { safePlay } from "@/lib/safeVideo";
 gsap.registerPlugin(ScrollTrigger, SplitText);
 
 const MOBILE_HERO_MQ = "(max-width: 768px)";
+const DESKTOP_HERO_VIDEO = "/videos/herobg.mp4";
+const MOBILE_HERO_VIDEO = "/videos/herobg-mobile.mp4";
 /** Generation Bread still — never use old Spylt preview art as fallback */
 const HERO_STILL = "/images/generation-bread-cheese-roll.png";
+/** Small poster. The full PNG is only used through the image optimizer. */
+const HERO_POSTER = "/images/hero-poster.jpg";
 
 interface HeroSectionProps {
   onLoaded: () => void;
@@ -25,6 +29,8 @@ const HeroSection: React.FC<HeroSectionProps> = ({ onLoaded, triggerAnimation })
   const desktopVideoRef = useRef<HTMLVideoElement>(null);
   const mobileVideoRef = useRef<HTMLVideoElement>(null);
   const [useMobileFallback, setUseMobileFallback] = useState(false);
+  const [isMobileHero, setIsMobileHero] = useState(false);
+  const [heroReady, setHeroReady] = useState(false);
   const loadedOnce = useRef(false);
 
   const markLoaded = useCallback(() => {
@@ -81,8 +87,17 @@ const HeroSection: React.FC<HeroSectionProps> = ({ onLoaded, triggerAnimation })
   }, [markLoaded]);
 
   useEffect(() => {
+    const mq = window.matchMedia(MOBILE_HERO_MQ);
+    const apply = () => setIsMobileHero(mq.matches);
+    apply();
+    setHeroReady(true);
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, []);
+
+  useEffect(() => {
     const container = desktopVideoRef.current?.closest(".hero-container");
-    if (!container) return;
+    if (!container || !heroReady) return;
 
     const observer = new IntersectionObserver(
       ([entry]) => {
@@ -106,7 +121,7 @@ const HeroSection: React.FC<HeroSectionProps> = ({ onLoaded, triggerAnimation })
       observer.disconnect();
       mq.removeEventListener("change", syncPlayback);
     };
-  }, [syncPlayback]);
+  }, [syncPlayback, heroReady, isMobileHero]);
 
   useEffect(() => {
     if (!triggerAnimation) return;
@@ -269,12 +284,12 @@ const HeroSection: React.FC<HeroSectionProps> = ({ onLoaded, triggerAnimation })
         ) : (
           <video
             ref={mobileVideoRef}
-            src="/videos/herobg-mobile.mp4"
+            src={heroReady && isMobileHero ? MOBILE_HERO_VIDEO : undefined}
             muted
             loop
             playsInline
-            preload="auto"
-            poster={HERO_STILL}
+            preload={heroReady && isMobileHero ? "auto" : "none"}
+            poster={HERO_POSTER}
             className="theme-lock-media absolute inset-0 w-full h-full object-cover object-[center_35%] md:hidden"
             onError={() => {
               setUseMobileFallback(true);
@@ -290,12 +305,12 @@ const HeroSection: React.FC<HeroSectionProps> = ({ onLoaded, triggerAnimation })
         )}
         <video
           ref={desktopVideoRef}
-          src="/videos/herobg.mp4"
+          src={heroReady && !isMobileHero ? DESKTOP_HERO_VIDEO : undefined}
           muted
           loop
           playsInline
-          preload="auto"
-          poster={HERO_STILL}
+          preload={heroReady && !isMobileHero ? "auto" : "none"}
+          poster={HERO_POSTER}
           className="theme-lock-media absolute inset-0 hidden h-full w-full object-cover md:block"
           onCanPlayThrough={() => {
             markLoaded();

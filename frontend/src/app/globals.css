@@ -1,9 +1,9 @@
-@import url("https://fonts.googleapis.com/css2?family=Antonio:wght@100..700&display=swap");
 @import "tailwindcss";
 
 @font-face {
   font-family: "ProximaNova, sans-serif";
-  src: url("/fonts/ProximaNova-Regular.otf");
+  src: url("/fonts/ProximaNova-Regular.otf") format("opentype");
+  font-display: swap;
 }
 
 @theme {
@@ -19,7 +19,7 @@
   --color-milk-yellow: #e3d3bc;
   --color-red: #a02128;
   --color-milk: #faeade;
-  --font-sans: "Antonio", sans-serif;
+  --font-sans: var(--font-antonio), sans-serif;
   --font-paragraph: "ProximaNova, sans-serif";
 }
 
@@ -30,7 +30,7 @@ body {
   box-sizing: border-box;
   background-color: #faeade;
   color: #523122;
-  font-family: "Antonio", sans-serif;
+  font-family: var(--font-antonio), sans-serif;
   overflow-x: hidden;
   scrollbar-width: none; /* Firefox */
   -ms-overflow-style: none; /* IE 10+ */

@@ -34,12 +34,14 @@ const Navbar = () => {
           <>
             <Link
               href="/order"
+              prefetch={false}
               className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors"
             >
               Menu
             </Link>
             <Link
               href={isAdmin ? "/admin" : "/dashboard"}
+              prefetch={false}
               className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors"
             >
               {isAdmin ? "Admin" : "Dashboard"}
@@ -47,6 +49,7 @@ const Navbar = () => {
             {!isAdmin && (
               <Link
                 href="/track"
+                prefetch={false}
                 className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors"
               >
                 Track
@@ -71,14 +74,15 @@ const Navbar = () => {
           <>
             <Link
               href="/order"
+              prefetch={false}
               className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors whitespace-nowrap"
             >
               Menu
             </Link>
-            <Link href="/login" className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors whitespace-nowrap">
+            <Link href="/login" prefetch={false} className="text-dark-brown font-bold uppercase text-xs sm:text-sm md:text-lg hover:text-light-brown transition-colors whitespace-nowrap">
               Login
             </Link>
-            <Link href="/register" className="text-dark-brown bg-light-brown hover:bg-mid-brown hover:text-milk transition-colors uppercase font-bold text-xs sm:text-sm md:text-lg rounded-full py-2 px-3.5 sm:px-6 md:py-3 md:px-10 shadow-lg whitespace-nowrap">
+            <Link href="/register" prefetch={false} className="text-dark-brown bg-light-brown hover:bg-mid-brown hover:text-milk transition-colors uppercase font-bold text-xs sm:text-sm md:text-lg rounded-full py-2 px-3.5 sm:px-6 md:py-3 md:px-10 shadow-lg whitespace-nowrap">
               Get Started
             </Link>
           </>

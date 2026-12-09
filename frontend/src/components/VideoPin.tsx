@@ -6,7 +6,7 @@ import { ScrollTrigger } from "gsap/all";
 import { useRef, useEffect } from "react";
 
 import { smoothScrollVars } from "@/lib/scrollConfig";
-import { safePlay } from "@/lib/safeVideo";
+import { safePause, safePlay } from "@/lib/safeVideo";
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -22,13 +22,14 @@ const VideoPinSection = () => {
       ([entry]) => {
         if (entry.isIntersecting) {
           safePlay(video);
+        } else {
+          safePause(video);
         }
       },
-      { threshold: 0.2 }
+      { rootMargin: "240px 0px", threshold: 0.01 }
     );
 
     observer.observe(video);
-    safePlay(video);
     return () => observer.disconnect();
   }, []);
 
@@ -134,11 +135,11 @@ const VideoPinSection = () => {
       <div className="video-box">
         <video
           ref={videoRef}
-          src="/videos/pinvideo.mp4"
+          data-src="/videos/pinvideo.mp4"
           playsInline
           muted
           loop
-          preload="auto"
+          preload="none"
         />
       </div>
     </section>
