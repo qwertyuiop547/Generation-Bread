@@ -2,6 +2,7 @@
 import csv
 import json
 import logging
+import os
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -20,12 +21,12 @@ from django.core.mail import send_mail
 from django.conf import settings
 from django.http import HttpResponse
 from django.contrib.auth import authenticate, login
+from django.contrib.auth.hashers import make_password
 from django.db import connection, transaction
 from django.db.models import Count
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
-from rest_framework_simplejwt.tokens import RefreshToken
-from .models import CustomUser, Order, OrderItem, Cart, CartItem, MenuItem, ShiftLog, StaffActivity, AbsenceRequest, ShiftAssignment, OrderStatusLog
+from .models import ActiveLoginSession, CustomUser, Order, OrderItem, Cart, CartItem, MenuItem, ShiftLog, StaffActivity, AbsenceRequest, ShiftAssignment, OrderStatusLog
 from . import shift_hours
 from . import attendance_calendar
 from . import drink_prep
@@ -44,6 +45,7 @@ from .security import is_login_locked, record_login_failure, clear_login_failure
 from .sql_safety import normalize_email, normalize_text
 from .access_control import authorize_order_access, require_authenticated_user
 from .security_audit import log_security_event
+from .login_sessions import end_login_session, issue_login_tokens
 from .uploads import validate_uploaded_image
 from .permissions import IsStaffOrAdmin, IsAdminRole
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -160,15 +162,22 @@ def jwt_login_view(request):
     if not user.is_active:
         return Response({'error': 'Account is inactive.'}, status=status.HTTP_401_UNAUTHORIZED)
 
+    if not user.is_email_verified:
+        return Response(
+            {
+                'error': 'Please verify your email with the 6-digit code before signing in.',
+                'code': 'EMAIL_NOT_VERIFIED',
+                'email': user.email,
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
     clear_login_failures(request, email)
+    tokens = issue_login_tokens(user)
     log_security_event('login_success', request=request, user=user)
     
-    # Generate JWT tokens
-    refresh = RefreshToken.for_user(user)
-    
     return Response({
-        'access': str(refresh.access_token),
-        'refresh': str(refresh),
+        **tokens,
         'user': {
             'id': user.id,
             'email': user.email,
@@ -201,24 +210,31 @@ def _get_or_create_google_user(email, name=''):
     display_name = (name or '').strip()[:150] or 'Google User'
     try:
         user = CustomUser.objects.get(email=email)
-        updated_fields = []
-        if display_name and user.first_name in ('', 'Guest', 'Google User'):
-            user.first_name = display_name
-            updated_fields.append('first_name')
-        if not user.is_email_verified:
-            user.is_email_verified = True
-            updated_fields.append('is_email_verified')
-        if updated_fields:
-            user.save(update_fields=updated_fields)
-        return user
     except CustomUser.DoesNotExist:
-        return CustomUser.objects.create_user(
+        user, created = CustomUser.objects.get_or_create(
             username=email,
-            email=email,
-            password=secrets.token_urlsafe(32),
-            first_name=display_name,
-            is_email_verified=True,
+            defaults={
+                'email': email,
+                'password': lambda: make_password(secrets.token_urlsafe(32)),
+                'first_name': display_name,
+                'is_email_verified': True,
+            },
         )
+        if created:
+            return user
+        if normalize_email(user.email) != email:
+            raise ValueError('This Google email cannot be linked to the existing account.')
+
+    updated_fields = []
+    if user.first_name in ('', 'Guest', 'Google User'):
+        user.first_name = display_name
+        updated_fields.append('first_name')
+    if not user.is_email_verified:
+        user.is_email_verified = True
+        updated_fields.append('is_email_verified')
+    if updated_fields:
+        user.save(update_fields=updated_fields)
+    return user
 
 
 def _verify_google_id_token(id_token):
@@ -333,12 +349,11 @@ def google_login_view(request):
     if not user.is_active:
         return Response({'error': 'Account is inactive.'}, status=status.HTTP_401_UNAUTHORIZED)
 
+    tokens = issue_login_tokens(user)
     log_security_event('google_login_success', request=request, user=user)
-    refresh = RefreshToken.for_user(user)
 
     return Response({
-        'access': str(refresh.access_token),
-        'refresh': str(refresh),
+        **tokens,
         'user': {
             'id': user.id,
             'email': user.email,
@@ -346,6 +361,110 @@ def google_login_view(request):
             'role': user.role,
         },
     })
+
+
+def _build_otp_email_html(title, intro, code, footer):
+    """Consistent Generation Bread OTP email template."""
+    return f"""
+    <div style="font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px 24px; background: #2a1810; border-radius: 24px; color: #faeade;">
+        <div style="text-align: center; margin-bottom: 24px;">
+            <h1 style="color: #faeade; font-size: 26px; font-weight: 800; letter-spacing: 0.05em; margin: 0; text-transform: uppercase;">GENERATION <span style="color: #e3a458;">BREAD</span></h1>
+            <p style="color: #e3a458; font-size: 11px; text-transform: uppercase; letter-spacing: 0.25em; margin: 6px 0 0;">Tacloban City · Fresh Bakes</p>
+        </div>
+        <div style="background: #3a2217; border: 1px solid rgba(227, 164, 88, 0.25); border-radius: 18px; padding: 28px 20px; text-align: center;">
+            <h2 style="color: #faeade; font-size: 20px; margin: 0 0 12px; font-weight: 700;">{title}</h2>
+            <p style="color: rgba(250, 234, 222, 0.8); font-size: 14px; line-height: 1.5; margin: 0 0 20px;">{intro}</p>
+            <div style="background: #523122; color: #faeade; border: 2px solid #e3a458; font-size: 32px; letter-spacing: 10px; padding: 14px 24px; border-radius: 14px; display: inline-block; font-weight: 800; font-family: monospace; margin: 0 auto;">
+                {code}
+            </div>
+            <p style="color: rgba(250, 234, 222, 0.55); font-size: 12px; margin: 20px 0 0;">{footer}</p>
+        </div>
+    </div>
+    """
+
+
+def _send_auth_email(subject, message, html_message, recipient):
+    """Send OTP email via HTTPS provider (when configured) or Django SMTP."""
+    gmail_webhook = os.environ.get('GMAIL_WEBHOOK_URL', '').strip()
+    if gmail_webhook:
+        req = urllib.request.Request(
+            gmail_webhook,
+            data=json.dumps({
+                'secret': os.environ.get('GMAIL_WEBHOOK_SECRET', '').strip(),
+                'to': recipient,
+                'subject': subject,
+                'text': message,
+                'html': html_message,
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f'Gmail webhook returned HTTP {resp.status}')
+        return
+
+    brevo_key = os.environ.get('BREVO_API_KEY', '').strip()
+    if brevo_key:
+        sender_email = (
+            os.environ.get('BREVO_FROM_EMAIL', '').strip()
+            or getattr(settings, 'DEFAULT_FROM_EMAIL', '')
+            or 'noreply@example.com'
+        )
+        req = urllib.request.Request(
+            'https://api.brevo.com/v3/smtp/email',
+            data=json.dumps({
+                'sender': {'name': 'Generation Bread', 'email': sender_email},
+                'to': [{'email': recipient}],
+                'subject': subject,
+                'textContent': message,
+                'htmlContent': html_message,
+            }).encode('utf-8'),
+            headers={
+                'api-key': brevo_key,
+                'Content-Type': 'application/json',
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f'Brevo returned HTTP {resp.status}')
+        return
+
+    resend_key = os.environ.get('RESEND_API_KEY', '').strip()
+    if resend_key:
+        from_addr = (
+            os.environ.get('RESEND_FROM_EMAIL', '').strip()
+            or 'Generation Bread <onboarding@resend.dev>'
+        )
+        req = urllib.request.Request(
+            'https://api.resend.com/emails',
+            data=json.dumps({
+                'from': from_addr,
+                'to': [recipient],
+                'subject': subject,
+                'text': message,
+                'html': html_message,
+            }).encode('utf-8'),
+            headers={
+                'Authorization': f'Bearer {resend_key}',
+                'Content-Type': 'application/json',
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f'Resend returned HTTP {resp.status}')
+        return
+
+    send_mail(
+        subject=subject,
+        message=message,
+        html_message=html_message,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[recipient],
+        fail_silently=False,
+    )
 
 
 @api_view(['POST'])
@@ -360,41 +479,28 @@ def register_view(request):
     user = serializer.save()
     code = user.generate_verification_code()
 
-    # Send verification email
     try:
-        send_mail(
-            subject='☕ Spylt - Verify Your Email',
-            message=f'Hi {user.first_name}!\n\nYour verification code is: {code}\n\nThis code expires in 10 minutes.\n\nWelcome to Spylt Coffee! ☕',
-            html_message=f"""
-            <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 30px; background: #faeade; border-radius: 20px;">
-                <div style="text-align: center; margin-bottom: 20px;">
-                    <h1 style="color: #523122; font-size: 28px; margin: 0;">☕ SPYLT</h1>
-                    <p style="color: #a26833; margin: 5px 0;">AI-Powered Smart Coffee</p>
-                </div>
-                <div style="background: white; border-radius: 15px; padding: 30px; text-align: center;">
-                    <h2 style="color: #523122; margin-top: 0;">Verify Your Email</h2>
-                    <p style="color: #666;">Hi <strong>{user.first_name}</strong>, use the code below to verify your account:</p>
-                    <div style="background: #523122; color: #faeade; font-size: 32px; letter-spacing: 8px; padding: 15px 30px; border-radius: 12px; display: inline-block; font-weight: bold; margin: 15px 0;">
-                        {code}
-                    </div>
-                    <p style="color: #999; font-size: 13px; margin-top: 20px;">This code expires in 10 minutes.</p>
-                </div>
-            </div>
-            """,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[user.email],
-            fail_silently=False,
+        _send_auth_email(
+            subject='Generation Bread - Verify Your Email',
+            message=f'Hi {user.first_name}!\n\nYour verification code is: {code}\n\nThis code expires in 10 minutes.\n\nWelcome to Generation Bread!',
+            html_message=_build_otp_email_html(
+                'Verify Your Email',
+                f'Hi <strong>{user.first_name}</strong>, enter the 6-digit verification code below to activate your account:',
+                code,
+                'This code is valid for <strong>10 minutes</strong>.',
+            ),
+            recipient=user.email,
         )
-    except Exception as e:
-        # If email fails, still return success but include warning
+    except Exception as exc:
+        logger.warning('register_verification_email_failed email=%s error=%s', user.email, exc)
         return Response({
-            'message': 'Account created. Email sending failed — use the code below for demo.',
+            'message': 'Account created. Email sending failed in demo mode — enter the verification code shown below.',
             'demo_code': code,
             'email': user.email,
         }, status=status.HTTP_201_CREATED)
 
     return Response({
-        'message': 'Account created! Check your email for the verification code.',
+        'message': 'Account created! Enter the 6-digit verification code sent to your email.',
         'email': user.email,
     }, status=status.HTTP_201_CREATED)
 
@@ -457,30 +563,21 @@ def resend_code_view(request):
     code = user.generate_verification_code()
 
     try:
-        send_mail(
-            subject='☕ Spylt - New Verification Code',
+        _send_auth_email(
+            subject='Generation Bread - New Verification Code',
             message=f'Your new verification code is: {code}\n\nThis code expires in 10 minutes.',
-            html_message=f"""
-            <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 30px; background: #faeade; border-radius: 20px;">
-                <div style="text-align: center; margin-bottom: 20px;">
-                    <h1 style="color: #523122; font-size: 28px; margin: 0;">☕ SPYLT</h1>
-                </div>
-                <div style="background: white; border-radius: 15px; padding: 30px; text-align: center;">
-                    <h2 style="color: #523122; margin-top: 0;">New Verification Code</h2>
-                    <div style="background: #523122; color: #faeade; font-size: 32px; letter-spacing: 8px; padding: 15px 30px; border-radius: 12px; display: inline-block; font-weight: bold; margin: 15px 0;">
-                        {code}
-                    </div>
-                    <p style="color: #999; font-size: 13px; margin-top: 20px;">This code expires in 10 minutes.</p>
-                </div>
-            </div>
-            """,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[user.email],
-            fail_silently=False,
+            html_message=_build_otp_email_html(
+                'New Verification Code',
+                'Use the 6-digit verification code below to activate your account:',
+                code,
+                'This code is valid for <strong>10 minutes</strong>.',
+            ),
+            recipient=user.email,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning('resend_verification_email_failed email=%s error=%s', user.email, exc)
         return Response({
-            'message': 'Email sending failed — use the code below for demo.',
+            'message': 'Verification code generated in demo mode — enter the code below.',
             'demo_code': code,
         }, status=status.HTTP_200_OK)
 
@@ -507,31 +604,23 @@ def forgot_password_view(request):
     code = user.generate_verification_code()
 
     try:
-        send_mail(
+        _send_auth_email(
             subject='🥐 Generation Bread - Password Reset Code',
             message=f'Hi {user.first_name or "there"}!\n\nYour password reset code is: {code}\n\nThis code expires in 10 minutes.\n\nIf you did not request this, please ignore this email.',
-            html_message=f"""
-            <div style="font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px 24px; background: #2a1810; border-radius: 24px; color: #faeade;">
-                <div style="text-align: center; margin-bottom: 24px;">
-                    <h1 style="color: #faeade; font-size: 26px; font-weight: 800; letter-spacing: 0.05em; margin: 0; text-transform: uppercase;">GENERATION <span style="color: #e3a458;">BREAD</span></h1>
-                    <p style="color: #e3a458; font-size: 11px; text-transform: uppercase; letter-spacing: 0.25em; margin: 6px 0 0;">Tacloban City · Fresh Bakes</p>
-                </div>
-                <div style="background: #3a2217; border: 1px solid rgba(227, 164, 88, 0.25); border-radius: 18px; padding: 28px 20px; text-align: center;">
-                    <h2 style="color: #faeade; font-size: 20px; margin: 0 0 12px; font-weight: 700;">Password Reset Request</h2>
-                    <p style="color: rgba(250, 234, 222, 0.8); font-size: 14px; line-height: 1.5; margin: 0 0 20px;">Use the 6-digit code below to set a new password for your account:</p>
-                    <div style="background: #523122; color: #faeade; border: 2px solid #e3a458; font-size: 32px; letter-spacing: 10px; padding: 14px 24px; border-radius: 14px; display: inline-block; font-weight: 800; font-family: monospace; margin: 0 auto;">
-                        {code}
-                    </div>
-                    <p style="color: rgba(250, 234, 222, 0.55); font-size: 12px; margin: 20px 0 0;">This code is valid for <strong>10 minutes</strong>. If you didn't request this reset, you can safely ignore this email.</p>
-                </div>
-            </div>
-            """,
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[user.email],
-            fail_silently=False,
+            html_message=_build_otp_email_html(
+                'Password Reset Request',
+                'Use the 6-digit code below to set a new password for your account:',
+                code,
+                'This code is valid for <strong>10 minutes</strong>. If you didn\'t request this reset, you can safely ignore this email.',
+            ),
+            recipient=user.email,
         )
     except Exception as exc:
         logger.warning('password_reset_email_failed email=%s error=%s', email, exc)
+        if not settings.DEBUG:
+            return Response({
+                'error': 'Could not send a reset code. Please try again later.',
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         return Response({
             'message': 'Reset code generated. (Email sending failed in demo mode — use the demo code below).',
             'demo_code': code,
@@ -547,6 +636,7 @@ def forgot_password_view(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([VerifyEmailRateThrottle])
+@transaction.atomic
 def reset_password_view(request):
     """Verify 6-digit code and set new password."""
     email, email_err = _require_email(request.data.get('email'))
@@ -566,7 +656,7 @@ def reset_password_view(request):
         return Response({'error': 'Password must be at least 10 characters.'}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        user = CustomUser.objects.get(email=email)
+        user = CustomUser.objects.select_for_update(no_key=True).get(email=email)
     except CustomUser.DoesNotExist:
         return Response({'error': 'Account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -582,6 +672,7 @@ def reset_password_view(request):
     user.verification_code_created = None
     user.is_email_verified = True
     user.save()
+    ActiveLoginSession.objects.filter(user=user).delete()
 
     clear_login_failures(request, email)
     log_security_event('password_reset_success', request=request, user=user)
@@ -632,11 +723,16 @@ def login_view(request):
             return response
         return Response({'error': 'Invalid email or password.'}, status=status.HTTP_401_UNAUTHORIZED)
 
+    if not user.is_email_verified:
+        return Response({'error': 'Verify your email before signing in.'}, status=status.HTTP_403_FORBIDDEN)
+
     clear_login_failures(request, email)
+    tokens = issue_login_tokens(user)
     log_security_event('login_success', request=request, user=user)
     login(request, user)
 
     return Response({
+        **tokens,
         'message': 'Login successful!',
         'user': UserSerializer(user).data,
     })
@@ -657,8 +753,7 @@ def logout_view(request):
     if not refresh:
         return Response({'error': 'refresh token is required.'}, status=status.HTTP_400_BAD_REQUEST)
     try:
-        token = RefreshToken(refresh)
-        token.blacklist()
+        end_login_session(refresh)
     except TokenError:
         log_security_event('logout_invalid_token', request=request)
         return Response({'error': 'Invalid or expired refresh token.'}, status=status.HTTP_400_BAD_REQUEST)

@@ -19,6 +19,7 @@ import {
   PieChart,
   Pie,
   Cell,
+  LabelList,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -29,6 +30,10 @@ import {
 } from "recharts";
 import { useThemeColors, withAlpha } from "@/lib/themeColors";
 import DemandForecastPanel from "@/components/DemandForecastPanel";
+import { jsPDF } from "jspdf";
+import autoTable from "jspdf-autotable";
+import { captureChartPng, triggerFileDownload } from "@/lib/chartExport";
+import { DownloadIcon } from "@/components/MiniIcons";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -166,19 +171,25 @@ export default function AdminDashboardPage() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [mounted, setMounted] = useState(false);
   const [totalUsers, setTotalUsers] = useState(0);
-  const [timeRange, setTimeRange] = useState<"7d" | "30d" | "all">("30d");
+  const [timeRange, setTimeRange] = useState<"7d" | "30d" | "all">("all");
+  const [activeDaysOnly, setActiveDaysOnly] = useState(false);
   const [shiftLineup, setShiftLineup] = useState<ShiftLineupData | null>(null);
   const [lineupLoading, setLineupLoading] = useState(true);
   const [prepDays, setPrepDays] = useState<7 | 30 | 90>(30);
   const [prepData, setPrepData] = useState<DrinkPrepData | null>(null);
   const [prepLoading, setPrepLoading] = useState(true);
   const [prepExportLoading, setPrepExportLoading] = useState(false);
+  const [pdfExportLoading, setPdfExportLoading] = useState(false);
   const [chartReady, setChartReady] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showMobileMenu, setShowMobileMenu] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const mobileMenuRef = useRef<HTMLDivElement>(null);
   const menuTlRef = useRef<gsap.core.Timeline | null>(null);
+  const prepChartRef = useRef<HTMLDivElement>(null);
+  const revenueChartRef = useRef<HTMLDivElement>(null);
+  const dailyOrdersChartRef = useRef<HTMLDivElement>(null);
+  const topSellingChartRef = useRef<HTMLDivElement>(null);
 
   const toggleMobileMenu = () => {
     if (isMobileMenuOpen) {
@@ -435,7 +446,47 @@ export default function AdminDashboardPage() {
   }, [orders, timeRange]);
 
   const dailyData = useMemo(() => {
-    const days = timeRange === "7d" ? 7 : timeRange === "30d" ? 30 : 60;
+    const activeOrders = filteredOrders.filter((o) => o.status !== "cancelled");
+
+    if (timeRange === "all") {
+      const byDay = new Map<string, { sortKey: number; date: string; orders: number; revenue: number }>();
+      activeOrders.forEach((o) => {
+        const dt = new Date(o.date);
+        if (Number.isNaN(dt.getTime())) return;
+        const dayStart = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
+        const iso = `${dayStart.getFullYear()}-${String(dayStart.getMonth() + 1).padStart(2, "0")}-${String(dayStart.getDate()).padStart(2, "0")}`;
+        const label = dayStart.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const existing = byDay.get(iso);
+        if (existing) {
+          existing.orders += 1;
+          existing.revenue += o.total;
+        } else {
+          byDay.set(iso, { sortKey: dayStart.getTime(), date: label, orders: 1, revenue: o.total });
+        }
+      });
+
+      const sorted = Array.from(byDay.values()).sort((a, b) => a.sortKey - b.sortKey);
+      if (sorted.length >= 2) {
+        return sorted.map(({ date, orders: count, revenue }) => ({ date, orders: count, revenue }));
+      }
+      if (sorted.length === 1) {
+        const anchor = new Date(sorted[0].sortKey);
+        const padded: { date: string; orders: number; revenue: number }[] = [];
+        for (let offset = -3; offset <= 3; offset++) {
+          const d = new Date(anchor);
+          d.setDate(anchor.getDate() + offset);
+          const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+          padded.push(
+            offset === 0
+              ? { date: sorted[0].date, orders: sorted[0].orders, revenue: sorted[0].revenue }
+              : { date: label, orders: 0, revenue: 0 }
+          );
+        }
+        return padded;
+      }
+    }
+
+    const days = timeRange === "7d" ? 7 : 30;
     const map: Record<string, { orders: number; revenue: number }> = {};
     for (let i = days - 1; i >= 0; i--) {
       const d = new Date();
@@ -443,35 +494,61 @@ export default function AdminDashboardPage() {
       const key = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
       map[key] = { orders: 0, revenue: 0 };
     }
-    filteredOrders
-      .filter((o) => o.status !== "cancelled")
-      .forEach((o) => {
-        const key = new Date(o.date).toLocaleDateString("en-US", { month: "short", day: "numeric" });
-        if (map[key]) {
-          map[key].orders++;
-          map[key].revenue += o.total;
-        }
-      });
-    return Object.entries(map).map(([date, v]) => ({ date, ...v }));
-  }, [filteredOrders, timeRange]);
+    activeOrders.forEach((o) => {
+      const key = new Date(o.date).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+      if (map[key]) {
+        map[key].orders++;
+        map[key].revenue += o.total;
+      }
+    });
+    const series = Object.entries(map).map(([date, v]) => ({ date, ...v }));
+    if (activeDaysOnly) {
+      const onlyActive = series.filter((d) => d.orders > 0 || d.revenue > 0);
+      if (onlyActive.length > 0) return onlyActive;
+    }
+    return series;
+  }, [filteredOrders, timeRange, activeDaysOnly]);
 
   const popularDrinks = useMemo(() => {
-    const map: Record<string, number> = {};
-    filteredOrders.forEach((o) =>
-      o.items.forEach((i) => {
-        const base = menuDrinks.find((d) => i.name.startsWith(d)) || i.name;
-        map[base] = (map[base] || 0) + i.qty;
-      })
-    );
+    const map: Record<string, { qty: number; revenue: number }> = {};
+    filteredOrders
+      .filter((o) => o.status !== "cancelled")
+      .forEach((o) =>
+        o.items.forEach((i) => {
+          const base = menuDrinks.find((d) => i.name.startsWith(d)) || i.name;
+          if (!map[base]) map[base] = { qty: 0, revenue: 0 };
+          map[base].qty += i.qty;
+          map[base].revenue += i.price * i.qty;
+        })
+      );
     return Object.entries(map)
-      .sort((a, b) => b[1] - a[1])
+      .sort((a, b) => b[1].qty - a[1].qty)
       .slice(0, 6)
-      .map(([name, value]) => ({
-        name: name.length > 14 ? name.slice(0, 12) + "…" : name,
-        value,
+      .map(([name, info]) => ({
+        name: name.length > 24 ? name.slice(0, 22) + "…" : name,
+        value: info.qty,
+        qtyLabel: `${info.qty} sold`,
+        revenue: info.revenue,
         fullName: name,
       }));
   }, [filteredOrders]);
+
+  const chartHighlights = useMemo(() => {
+    const activeDays = dailyData.filter((d) => d.orders > 0 || d.revenue > 0);
+    const peakRevenueDay = dailyData.reduce(
+      (best, cur) => (cur.revenue > best.revenue ? cur : best),
+      { date: "—", revenue: 0, orders: 0 }
+    );
+    const peakOrdersDay = dailyData.reduce(
+      (best, cur) => (cur.orders > best.orders ? cur : best),
+      { date: "—", revenue: 0, orders: 0 }
+    );
+    return {
+      activeDayCount: activeDays.length,
+      peakRevenueDay,
+      peakOrdersDay,
+    };
+  }, [dailyData]);
 
   const statusBreakdown = useMemo(() => {
     const map: Record<string, number> = {};
@@ -509,6 +586,138 @@ export default function AdminDashboardPage() {
       completed: filteredOrders.filter((o) => o.status === "completed").length,
     };
   }, [filteredOrders]);
+
+  const rangeLabel = timeRange === "7d" ? "Last 7 Days" : timeRange === "30d" ? "Last 30 Days" : "All Time";
+
+  const downloadChartPng = async (
+    ref: React.RefObject<HTMLDivElement | null>,
+    title: string,
+    slug: string
+  ) => {
+    const dataUrl = await captureChartPng(ref.current, title, `Generation Bread · ${rangeLabel}`);
+    if (!dataUrl) return;
+    triggerFileDownload(dataUrl, `generation-bread-${slug}-${timeRange}.png`);
+  };
+
+  const exportAnalyticsCsv = () => {
+    const lines = [
+      `Generation Bread - Sales & Analytics Report (${rangeLabel})`,
+      `Generated,${new Date().toLocaleString()}`,
+      "",
+      "Summary KPI,Value",
+      `Total Orders,${stats.totalOrders}`,
+      `Gross Revenue (PHP),${stats.totalRevenue.toFixed(2)}`,
+      `Average Order Value (PHP),${stats.avgOrderValue.toFixed(2)}`,
+      `Pending Queue,${stats.pending}`,
+      `Completed Orders,${stats.completed}`,
+      `Dine-In Revenue (PHP),${orderTypeRevenue.dineIn.revenue.toFixed(2)} (${orderTypeRevenue.dineIn.pct}%)`,
+      `Takeout Revenue (PHP),${orderTypeRevenue.takeout.revenue.toFixed(2)} (${orderTypeRevenue.takeout.pct}%)`,
+      "",
+      "Date,Orders,Revenue (PHP)",
+      ...dailyData.map((d) => `"${d.date}",${d.orders},${d.revenue.toFixed(2)}`),
+      "",
+      "Top Selling Item,Units Sold",
+      ...popularDrinks.map((p) => `"${p.fullName}",${p.value}`),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    triggerFileDownload(url, `generation-bread-analytics-${timeRange}.csv`);
+    URL.revokeObjectURL(url);
+  };
+
+  const exportAnalyticsPdf = async () => {
+    setPdfExportLoading(true);
+    try {
+      const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+      const pageW = doc.internal.pageSize.getWidth();
+      const pageH = doc.internal.pageSize.getHeight();
+
+      // Header band
+      doc.setFillColor(42, 24, 16);
+      doc.rect(0, 0, pageW, 28, "F");
+      doc.setTextColor(250, 234, 222);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(17);
+      doc.text("GENERATION BREAD", 14, 12);
+      doc.setFontSize(10);
+      doc.text(`Sales, Analytics & Graphs Report (${rangeLabel})`, 14, 20);
+      doc.setFontSize(8.5);
+      doc.text(`Generated: ${new Date().toLocaleString()}`, pageW - 14, 20, { align: "right" });
+
+      // KPI Summary Table
+      autoTable(doc, {
+        startY: 34,
+        head: [["Total Orders", "Gross Revenue", "Avg. Ticket (AOV)", "Dine-In Share", "Takeout Share"]],
+        body: [[
+          String(stats.totalOrders),
+          `PHP ${stats.totalRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          `PHP ${stats.avgOrderValue.toFixed(2)}`,
+          `PHP ${orderTypeRevenue.dineIn.revenue.toFixed(2)} (${orderTypeRevenue.dineIn.pct}%)`,
+          `PHP ${orderTypeRevenue.takeout.revenue.toFixed(2)} (${orderTypeRevenue.takeout.pct}%)`,
+        ]],
+        headStyles: { fillColor: [162, 104, 51], textColor: [250, 234, 222], fontStyle: "bold", fontSize: 8.5 },
+        bodyStyles: { textColor: [42, 24, 16], fontSize: 9, fontStyle: "bold" },
+      });
+
+      let cursorY = ((doc as any).lastAutoTable?.finalY ?? 56) + 8;
+
+      // Embed chart PNGs
+      const chartSpecs = [
+        { ref: revenueChartRef, title: "Revenue Trajectory" },
+        { ref: dailyOrdersChartRef, title: "Daily Order Volume" },
+        { ref: topSellingChartRef, title: "Top Selling Bakes & Beverages" },
+        { ref: prepChartRef, title: "Average Prep Time by Staff (Minutes)" },
+      ];
+
+      for (const spec of chartSpecs) {
+        const png = await captureChartPng(spec.ref.current, spec.title, `Generation Bread · ${rangeLabel}`);
+        if (!png) continue;
+        const imgProps = doc.getImageProperties(png);
+        const renderW = pageW - 28;
+        const renderH = Math.min(82, (imgProps.height / imgProps.width) * renderW);
+        if (cursorY + renderH > pageH - 16) {
+          doc.addPage();
+          cursorY = 16;
+        }
+        doc.addImage(png, "PNG", 14, cursorY, renderW, renderH);
+        cursorY += renderH + 6;
+      }
+
+      // Daily breakdown (only days with activity, or latest 14 days if empty)
+      const activeDays = dailyData.filter((d) => d.orders > 0 || d.revenue > 0);
+      const dayRows = activeDays.length > 0 ? activeDays : dailyData.slice(-10);
+
+      if (cursorY + 35 > pageH - 16) {
+        doc.addPage();
+        cursorY = 16;
+      }
+
+      autoTable(doc, {
+        startY: cursorY,
+        head: [["Date", "Orders", "Revenue (PHP)"]],
+        body: dayRows.map((d) => [d.date, String(d.orders), `PHP ${d.revenue.toFixed(2)}`]),
+        headStyles: { fillColor: [42, 24, 16], textColor: [250, 234, 222], fontStyle: "bold", fontSize: 8.5 },
+        bodyStyles: { textColor: [42, 24, 16], fontSize: 8.5 },
+        alternateRowStyles: { fillColor: [250, 246, 240] },
+      });
+
+      if (popularDrinks.length > 0) {
+        const nextY = ((doc as any).lastAutoTable?.finalY ?? cursorY + 20) + 8;
+        autoTable(doc, {
+          startY: nextY,
+          head: [["Top Selling Item", "Units Sold"]],
+          body: popularDrinks.map((p) => [p.fullName, String(p.value)]),
+          headStyles: { fillColor: [162, 104, 51], textColor: [250, 234, 222], fontStyle: "bold", fontSize: 8.5 },
+          bodyStyles: { textColor: [42, 24, 16], fontSize: 8.5 },
+          alternateRowStyles: { fillColor: [250, 246, 240] },
+        });
+      }
+
+      doc.save(`generation-bread-analytics-report-${timeRange}.pdf`);
+    } finally {
+      setPdfExportLoading(false);
+    }
+  };
 
   const recentOrders = filteredOrders.slice(0, 6);
 
@@ -718,20 +927,41 @@ export default function AdminDashboardPage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 p-1 rounded-full bg-[#EBE3D7]/60 border border-[#EBE3D7] w-fit shadow-inner self-start sm:self-auto">
-            {(["7d", "30d", "all"] as const).map((r) => (
-              <button
-                key={r}
-                onClick={() => setTimeRange(r)}
-                className={`px-5 py-2 rounded-full text-xs font-extrabold uppercase tracking-wider transition-all duration-200 ${
-                  timeRange === r
-                    ? "bg-[#2A1810] text-[#FAEADE] shadow-md -translate-y-0.5"
-                    : "text-[#2A1810]/70 hover:text-[#2A1810] hover:bg-white/60"
-                }`}
-              >
-                {r === "7d" ? "7 Days" : r === "30d" ? "30 Days" : "All Time"}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+            <div className="flex items-center gap-1.5 p-1 rounded-full bg-[#EBE3D7]/60 border border-[#EBE3D7] w-fit shadow-inner">
+              {(["7d", "30d", "all"] as const).map((r) => (
+                <button
+                  key={r}
+                  onClick={() => setTimeRange(r)}
+                  className={`px-4 py-2 rounded-full text-xs font-extrabold uppercase tracking-wider transition-all duration-200 ${
+                    timeRange === r
+                      ? "bg-[#2A1810] text-[#FAEADE] shadow-md -translate-y-0.5"
+                      : "text-[#2A1810]/70 hover:text-[#2A1810] hover:bg-white/60"
+                  }`}
+                >
+                  {r === "7d" ? "7 Days" : r === "30d" ? "30 Days" : "All Time"}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={exportAnalyticsPdf}
+              disabled={pdfExportLoading}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#2A1810] hover:bg-[#3e251a] text-[#FAEADE] px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider shadow-sm transition-all active:scale-95 disabled:opacity-60"
+            >
+              <DownloadIcon size={14} />
+              <span>{pdfExportLoading ? "Building PDF…" : "Download PDF Report"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={exportAnalyticsCsv}
+              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-700 hover:bg-emerald-800 text-white px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider shadow-sm transition-all active:scale-95"
+            >
+              <DownloadIcon size={14} />
+              <span>Export Sales CSV</span>
+            </button>
           </div>
         </div>
 
@@ -1078,10 +1308,21 @@ export default function AdminDashboardPage() {
               {/* Chart + Barista Table */}
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
                 <div>
-                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#2A1810]/70 mb-3">
-                    Average Prep Time by Staff (Minutes)
-                  </h4>
-                  <div className="h-64 min-h-[16rem] w-full min-w-0 bg-white/60 rounded-2xl border border-[#EBE3D7] p-3">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#2A1810]/70">
+                      Average Prep Time by Staff (Minutes)
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => downloadChartPng(prepChartRef, "Average Prep Time by Staff", "prep-times")}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#EBE3D7] bg-[#FAF6F0] hover:bg-[#2A1810] hover:text-[#FAEADE] px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-[#2A1810]/75 transition-colors"
+                      title="Download chart as PNG"
+                    >
+                      <DownloadIcon size={11} />
+                      <span>PNG</span>
+                    </button>
+                  </div>
+                  <div ref={prepChartRef} className="h-64 min-h-[16rem] w-full min-w-0 bg-white/60 rounded-2xl border border-[#EBE3D7] p-3">
                     {chartReady ? (
                       <ResponsiveContainer width="100%" height="100%" minWidth={0}>
                         <BarChart data={prepChartData} layout="vertical" margin={{ left: 8, right: 16 }}>
@@ -1156,44 +1397,109 @@ export default function AdminDashboardPage() {
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
           {/* Revenue Trend Chart */}
           <div className="bg-[#FFFDF9] border border-[#EBE3D7] rounded-3xl p-6 shadow-[0_4px_24px_rgba(42,24,16,0.06)] min-w-0">
-            <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight mb-4">
-              Revenue Trajectory
-            </h3>
-            <div className="h-64 min-h-[16rem] w-full min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight">
+                  Revenue Trajectory
+                </h3>
+                <p className="text-xs font-paragraph text-[#2A1810]/55 mt-0.5">
+                  Peak:{" "}
+                  <strong className="text-[#A26833]">
+                    ₱{chartHighlights.peakRevenueDay.revenue.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                  </strong>
+                  {chartHighlights.peakRevenueDay.revenue > 0 ? ` (${chartHighlights.peakRevenueDay.date})` : ""} ·{" "}
+                  {chartHighlights.activeDayCount} active {chartHighlights.activeDayCount === 1 ? "day" : "days"}
+                </p>
+              </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {timeRange !== "all" && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveDaysOnly((v) => !v)}
+                      className={`rounded-full border px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-wider transition-colors ${
+                        activeDaysOnly
+                          ? "border-[#2A1810] bg-[#2A1810] text-[#FAEADE]"
+                          : "border-[#EBE3D7] bg-[#FAF6F0] text-[#2A1810]/70 hover:text-[#2A1810]"
+                      }`}
+                    >
+                      {activeDaysOnly ? "Active Days Only" : "Hide Empty Days"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => downloadChartPng(revenueChartRef, "Revenue Trajectory", "revenue-trajectory")}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#EBE3D7] bg-[#FAF6F0] hover:bg-[#2A1810] hover:text-[#FAEADE] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[#2A1810]/80 transition-colors"
+                    title="Download Revenue Trajectory graph as PNG"
+                  >
+                    <DownloadIcon size={12} />
+                    <span>Download PNG</span>
+                  </button>
+                </div>
+            </div>
+            <div ref={revenueChartRef} className="h-64 min-h-[16rem] w-full min-w-0">
               {chartReady ? (
                 <ResponsiveContainer width="100%" height={256} minWidth={0}>
-                  <AreaChart data={dailyData}>
+                  <AreaChart data={dailyData} margin={{ top: 22, right: 20, left: 0, bottom: 4 }}>
                     <defs>
                       <linearGradient id="revGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#E3A458" stopOpacity={0.4} />
-                        <stop offset="95%" stopColor="#E3A458" stopOpacity={0.0} />
+                        <stop offset="5%" stopColor="#E3A458" stopOpacity={0.5} />
+                        <stop offset="95%" stopColor="#E3A458" stopOpacity={0.04} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} />
+                    <CartesianGrid strokeDasharray="4 4" stroke={chartGrid} vertical={false} />
                     <XAxis
                       dataKey="date"
                       tick={{ fontSize: 11, fill: chartTick }}
                       tickLine={false}
                       axisLine={false}
-                      interval={Math.max(0, Math.floor(dailyData.length / 7) - 1)}
+                      padding={{ left: 16, right: 16 }}
+                      interval={dailyData.length > 10 ? Math.max(0, Math.floor(dailyData.length / 7) - 1) : 0}
                     />
                     <YAxis
                       tick={{ fontSize: 11, fill: chartTick }}
                       tickLine={false}
                       axisLine={false}
+                      width={56}
                       tickFormatter={(v) => `₱${v}`}
                     />
                     <Tooltip
                       contentStyle={chartTooltip}
-                      formatter={(v: any) => [`₱${Number(v).toLocaleString()}`, "Revenue"]}
+                      cursor={{ stroke: "#A26833", strokeWidth: 1, strokeDasharray: "4 4" }}
+                      formatter={(v: any) => [`₱${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2 })}`, "Revenue"]}
                     />
                     <Area
                       type="monotone"
                       dataKey="revenue"
-                      stroke="#E3A458"
-                      strokeWidth={3}
+                      stroke="#C97D2E"
+                      strokeWidth={3.5}
                       fill="url(#revGrad)"
-                    />
+                      dot={(props: any) =>
+                        props.payload?.revenue > 0 ? (
+                          <circle
+                            key={`rev-dot-${props.index}`}
+                            cx={props.cx}
+                            cy={props.cy}
+                            r={5}
+                            fill="#A26833"
+                            stroke="#FFFDF9"
+                            strokeWidth={2.5}
+                          />
+                        ) : (
+                          <g key={`rev-dot-${props.index}`} />
+                        )
+                      }
+                      activeDot={{ r: 6.5, fill: "#2A1810", stroke: "#E3A458", strokeWidth: 2 }}
+                    >
+                      {dailyData.length <= 14 && (
+                        <LabelList
+                          dataKey="revenue"
+                          position="top"
+                          offset={10}
+                          formatter={(v: any) => (Number(v) > 0 ? `₱${Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : "")}
+                          style={{ fontSize: 11, fontWeight: 800, fill: "#2A1810" }}
+                        />
+                      )}
+                    </Area>
                   </AreaChart>
                 </ResponsiveContainer>
               ) : null}
@@ -1202,29 +1508,77 @@ export default function AdminDashboardPage() {
 
           {/* Daily Orders Chart */}
           <div className="bg-[#FFFDF9] border border-[#EBE3D7] rounded-3xl p-6 shadow-[0_4px_24px_rgba(42,24,16,0.06)] min-w-0">
-            <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight mb-4">
-              Daily Order Volume
-            </h3>
-            <div className="h-64 min-h-[16rem] w-full min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight">
+                  Daily Order Volume
+                </h3>
+                <p className="text-xs font-paragraph text-[#2A1810]/55 mt-0.5">
+                  Peak:{" "}
+                  <strong className="text-[#A26833]">
+                    {chartHighlights.peakOrdersDay.orders} {chartHighlights.peakOrdersDay.orders === 1 ? "order" : "orders"}
+                  </strong>
+                  {chartHighlights.peakOrdersDay.orders > 0 ? ` (${chartHighlights.peakOrdersDay.date})` : ""} ·{" "}
+                  {stats.totalOrders} total
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => downloadChartPng(dailyOrdersChartRef, "Daily Order Volume", "daily-orders")}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#EBE3D7] bg-[#FAF6F0] hover:bg-[#2A1810] hover:text-[#FAEADE] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[#2A1810]/80 transition-colors"
+                title="Download Daily Order Volume graph as PNG"
+              >
+                <DownloadIcon size={12} />
+                <span>Download PNG</span>
+              </button>
+            </div>
+            <div ref={dailyOrdersChartRef} className="h-64 min-h-[16rem] w-full min-w-0">
               {chartReady ? (
                 <ResponsiveContainer width="100%" height={256} minWidth={0}>
-                  <BarChart data={dailyData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} />
+                  <BarChart data={dailyData} margin={{ top: 22, right: 16, left: 0, bottom: 4 }}>
+                    <defs>
+                      <linearGradient id="ordersBarGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#E3A458" />
+                        <stop offset="100%" stopColor="#8E4E24" />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="4 4" stroke={chartGrid} vertical={false} />
                     <XAxis
                       dataKey="date"
                       tick={{ fontSize: 11, fill: chartTick }}
                       tickLine={false}
                       axisLine={false}
-                      interval={Math.max(0, Math.floor(dailyData.length / 7) - 1)}
+                      interval={dailyData.length > 10 ? Math.max(0, Math.floor(dailyData.length / 7) - 1) : 0}
                     />
                     <YAxis
                       tick={{ fontSize: 11, fill: chartTick }}
                       tickLine={false}
                       axisLine={false}
+                      width={32}
                       allowDecimals={false}
                     />
-                    <Tooltip contentStyle={chartTooltip} />
-                    <Bar dataKey="orders" fill="#A26833" radius={[8, 8, 0, 0]} />
+                    <Tooltip
+                      contentStyle={chartTooltip}
+                      cursor={{ fill: "rgba(227, 164, 88, 0.12)" }}
+                      formatter={(v: any) => [`${v} ${Number(v) === 1 ? "order" : "orders"}`, "Volume"]}
+                    />
+                    <Bar
+                      dataKey="orders"
+                      fill="url(#ordersBarGrad)"
+                      radius={[10, 10, 2, 2]}
+                      maxBarSize={44}
+                      background={{ fill: "#F3ECE1", radius: 10 }}
+                    >
+                      {dailyData.length <= 14 && (
+                        <LabelList
+                          dataKey="orders"
+                          position="top"
+                          offset={8}
+                          formatter={(v: any) => (Number(v) > 0 ? `${v}` : "")}
+                          style={{ fontSize: 11, fontWeight: 800, fill: "#2A1810" }}
+                        />
+                      )}
+                    </Bar>
                   </BarChart>
                 </ResponsiveContainer>
               ) : null}
@@ -1237,53 +1591,97 @@ export default function AdminDashboardPage() {
           {/* Order Type Split */}
           <div className="bg-[#FFFDF9] border border-[#EBE3D7] rounded-3xl p-6 shadow-[0_4px_24px_rgba(42,24,16,0.06)] flex flex-col justify-between">
             <div>
-              <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight mb-4">
+              <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight mb-3">
                 Revenue by Dining Type
               </h3>
-              <div className="space-y-4">
+
+              {/* Mini Donut Visual */}
+              <div className="relative mx-auto mb-3 h-32 w-32">
+                {chartReady && orderTypeRevenue.total > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                    <PieChart>
+                      <Pie
+                        data={orderTypeRevenue.chartData.filter((d) => d.revenue > 0)}
+                        dataKey="revenue"
+                        nameKey="type"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={36}
+                        outerRadius={54}
+                        paddingAngle={orderTypeRevenue.dineIn.revenue > 0 && orderTypeRevenue.takeout.revenue > 0 ? 4 : 0}
+                        stroke="none"
+                      >
+                        {orderTypeRevenue.chartData
+                          .filter((d) => d.revenue > 0)
+                          .map((entry, idx) => (
+                            <Cell key={idx} fill={entry.fill} />
+                          ))}
+                      </Pie>
+                      <Tooltip
+                        contentStyle={chartTooltip}
+                        formatter={(v: any, name: any) => [`₱${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2 })}`, name]}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center rounded-full border-[12px] border-[#F5EFE6]" />
+                )}
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                  <span className="text-[9px] font-extrabold uppercase tracking-widest text-[#2A1810]/45">Total</span>
+                  <span className="text-sm font-black text-[#2A1810] font-mono">
+                    ₱{orderTypeRevenue.total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-3">
                 {/* Dine-In */}
-                <div className="flex items-center gap-3.5">
-                  <div className="w-10 h-10 rounded-2xl bg-[#2A1810] text-[#FAEADE] flex items-center justify-center flex-shrink-0 shadow-xs">
+                <div className="flex items-center gap-3 rounded-2xl bg-[#FAF6F0] px-3.5 py-2.5 border border-[#EBE3D7]/70">
+                  <div className="w-9 h-9 rounded-xl bg-[#2A1810] text-[#FAEADE] flex items-center justify-center flex-shrink-0 shadow-xs text-sm">
                     🍽️
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
-                      <p className="text-xs font-extrabold text-[#2A1810]/60 uppercase tracking-wider">Dine-In</p>
+                      <p className="text-[11px] font-extrabold text-[#2A1810]/60 uppercase tracking-wider">Dine-In</p>
                       <span className="text-xs font-black text-[#2A1810]">{orderTypeRevenue.dineIn.pct}%</span>
                     </div>
-                    <p className="text-xl font-black text-[#2A1810] font-mono">
-                      ₱{orderTypeRevenue.dineIn.revenue.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                    </p>
-                    <p className="text-[10px] text-[#2A1810]/40 font-bold uppercase">
-                      {orderTypeRevenue.dineIn.orders} order{orderTypeRevenue.dineIn.orders !== 1 ? "s" : ""}
-                    </p>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-base font-black text-[#2A1810] font-mono">
+                        ₱{orderTypeRevenue.dineIn.revenue.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      </p>
+                      <p className="text-[10px] text-[#2A1810]/45 font-bold uppercase">
+                        {orderTypeRevenue.dineIn.orders} order{orderTypeRevenue.dineIn.orders !== 1 ? "s" : ""}
+                      </p>
+                    </div>
                   </div>
                 </div>
 
                 {/* Takeout */}
-                <div className="flex items-center gap-3.5">
-                  <div className="w-10 h-10 rounded-2xl bg-[#E3A458] text-[#2A1810] flex items-center justify-center flex-shrink-0 shadow-xs">
+                <div className="flex items-center gap-3 rounded-2xl bg-[#FAF6F0] px-3.5 py-2.5 border border-[#EBE3D7]/70">
+                  <div className="w-9 h-9 rounded-xl bg-[#E3A458] text-[#2A1810] flex items-center justify-center flex-shrink-0 shadow-xs text-sm">
                     🛍️
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
-                      <p className="text-xs font-extrabold text-[#2A1810]/60 uppercase tracking-wider">Takeout</p>
+                      <p className="text-[11px] font-extrabold text-[#2A1810]/60 uppercase tracking-wider">Takeout</p>
                       <span className="text-xs font-black text-[#2A1810]">{orderTypeRevenue.takeout.pct}%</span>
                     </div>
-                    <p className="text-xl font-black text-[#2A1810] font-mono">
-                      ₱{orderTypeRevenue.takeout.revenue.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                    </p>
-                    <p className="text-[10px] text-[#2A1810]/40 font-bold uppercase">
-                      {orderTypeRevenue.takeout.orders} order{orderTypeRevenue.takeout.orders !== 1 ? "s" : ""}
-                    </p>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-base font-black text-[#2A1810] font-mono">
+                        ₱{orderTypeRevenue.takeout.revenue.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      </p>
+                      <p className="text-[10px] text-[#2A1810]/45 font-bold uppercase">
+                        {orderTypeRevenue.takeout.orders} order{orderTypeRevenue.takeout.orders !== 1 ? "s" : ""}
+                      </p>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
 
             {/* Split Progress Bar */}
-            <div className="mt-6">
-              <div className="flex h-3.5 rounded-full overflow-hidden bg-[#2A1810]/10 p-0.5 border border-[#EBE3D7]">
+            <div className="mt-4">
+              <div className="flex h-3 rounded-full overflow-hidden bg-[#2A1810]/10 p-0.5 border border-[#EBE3D7]">
                 <div
                   className="bg-[#2A1810] rounded-l-full transition-all duration-700"
                   style={{ width: `${orderTypeRevenue.dineIn.pct}%` }}
@@ -1293,7 +1691,7 @@ export default function AdminDashboardPage() {
                   style={{ width: `${orderTypeRevenue.takeout.pct}%` }}
                 />
               </div>
-              <div className="flex justify-between mt-2 font-mono text-[10px] font-extrabold uppercase">
+              <div className="flex justify-between mt-1.5 font-mono text-[10px] font-extrabold uppercase">
                 <span className="text-[#2A1810]">Dine-In ({orderTypeRevenue.dineIn.pct}%)</span>
                 <span className="text-[#A26833]">Takeout ({orderTypeRevenue.takeout.pct}%)</span>
               </div>
@@ -1301,20 +1699,38 @@ export default function AdminDashboardPage() {
           </div>
 
           {/* Popular Items & Drinks Bar Chart */}
-          <div className="bg-[#FFFDF9] border border-[#EBE3D7] rounded-3xl p-6 shadow-[0_4px_24px_rgba(42,24,16,0.06)] lg:col-span-2">
-            <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight mb-4">
-              Top Selling Bakes & Beverages
-            </h3>
+          <div className="bg-[#FFFDF9] border border-[#EBE3D7] rounded-3xl p-6 shadow-[0_4px_24px_rgba(42,24,16,0.06)] lg:col-span-2 flex flex-col">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h3 className="text-lg font-black text-[#2A1810] uppercase tracking-tight">
+                  Top Selling Bakes & Beverages
+                </h3>
+                <p className="text-xs font-paragraph text-[#2A1810]/55 mt-0.5">
+                  Ranked by units ordered in {rangeLabel.toLowerCase()}
+                </p>
+              </div>
+              {popularDrinks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => downloadChartPng(topSellingChartRef, "Top Selling Bakes & Beverages", "top-selling")}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#EBE3D7] bg-[#FAF6F0] hover:bg-[#2A1810] hover:text-[#FAEADE] px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-[#2A1810]/80 transition-colors"
+                  title="Download Top Selling graph as PNG"
+                >
+                  <DownloadIcon size={12} />
+                  <span>Download PNG</span>
+                </button>
+              )}
+            </div>
             {popularDrinks.length === 0 ? (
-              <div className="h-64 flex items-center justify-center">
+              <div className="flex-1 min-h-[16rem] flex items-center justify-center">
                 <p className="font-paragraph text-[#2A1810]/40">No order data yet</p>
               </div>
             ) : (
-              <div className="h-64 min-h-[16rem] w-full min-w-0">
+              <div ref={topSellingChartRef} className="flex-1 min-h-[18rem] w-full min-w-0">
                 {chartReady ? (
-                  <ResponsiveContainer width="100%" height={256} minWidth={0}>
-                    <BarChart data={popularDrinks} layout="vertical">
-                      <CartesianGrid strokeDasharray="3 3" stroke={chartGrid} horizontal={false} />
+                  <ResponsiveContainer width="100%" height={290} minWidth={0}>
+                    <BarChart data={popularDrinks} layout="vertical" margin={{ top: 6, right: 56, left: 8, bottom: 6 }}>
+                      <CartesianGrid strokeDasharray="4 4" stroke={chartGrid} horizontal={false} />
                       <XAxis
                         type="number"
                         tick={{ fontSize: 11, fill: chartTick }}
@@ -1325,19 +1741,33 @@ export default function AdminDashboardPage() {
                       <YAxis
                         dataKey="name"
                         type="category"
-                        tick={{ fontSize: 11, fill: chartTickStrong, fontWeight: "bold" }}
+                        tick={{ fontSize: 12, fill: chartTickStrong, fontWeight: "bold" }}
                         tickLine={false}
                         axisLine={false}
-                        width={110}
+                        width={168}
                       />
                       <Tooltip
                         contentStyle={chartTooltip}
-                        formatter={(v: any, _: any, p: any) => [`${v} sold`, p?.payload?.fullName ?? ""]}
+                        cursor={{ fill: "rgba(227, 164, 88, 0.12)" }}
+                        formatter={(v: any, _: any, p: any) => [
+                          `${v} sold · ₱${Number(p?.payload?.revenue || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+                          p?.payload?.fullName ?? "",
+                        ]}
                       />
-                      <Bar dataKey="value" radius={[0, 8, 8, 0]}>
+                      <Bar
+                        dataKey="value"
+                        barSize={26}
+                        radius={[0, 10, 10, 0]}
+                        background={{ fill: "#F5EFE6", radius: 10 }}
+                      >
                         {popularDrinks.map((_, i) => (
                           <Cell key={i} fill={chartColors[i % chartColors.length]} />
                         ))}
+                        <LabelList
+                          dataKey="qtyLabel"
+                          position="right"
+                          style={{ fontSize: 11, fontWeight: 800, fill: "#2A1810" }}
+                        />
                       </Bar>
                     </BarChart>
                   </ResponsiveContainer>

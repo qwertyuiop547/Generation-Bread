@@ -2,9 +2,19 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 import json
 
 from .ws_limits import release_ws_slot, reserve_ws_slot
+from .ws_auth import user_from_jwt
 
 
-class OrderConsumer(AsyncWebsocketConsumer):
+class AuthenticatedOrderConsumer(AsyncWebsocketConsumer):
+    async def send(self, text_data=None, bytes_data=None, close=False):
+        user = await user_from_jwt(self.scope.get('auth_token'))
+        if not user.is_authenticated:
+            await self.close(code=4401)
+            return
+        await super().send(text_data=text_data, bytes_data=bytes_data, close=close)
+
+
+class OrderConsumer(AuthenticatedOrderConsumer):
     """Per-customer order updates (dashboard / track). Requires JWT ?token=."""
 
     async def connect(self):
@@ -64,7 +74,7 @@ class OrderConsumer(AsyncWebsocketConsumer):
         )
 
 
-class StaffOrderConsumer(AsyncWebsocketConsumer):
+class StaffOrderConsumer(AuthenticatedOrderConsumer):
     """Shared kitchen board for admin + staff — requires staff/admin JWT."""
 
     STAFF_GROUP = "orders"

@@ -22,12 +22,17 @@ function LoginPageContent() {
   const [remember, setRemember] = useState(false);
   const [showForgotModal, setShowForgotModal] = useState(false);
   const [error, setError] = useState("");
+  const [unverifiedEmail, setUnverifiedEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [slowHint, setSlowHint] = useState(false);
   const { login } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const redirect = searchParams.get("redirect") || "/";
+  const justVerified = searchParams.get("verified") === "1";
+  const visibleError = error || (searchParams.get("error") === "GoogleSession"
+    ? "Google sign-in could not be completed. Please try again."
+    : "");
 
   // Wake the Render free-tier API while the user types credentials.
   useEffect(() => {
@@ -46,6 +51,7 @@ function LoginPageContent() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setUnverifiedEmail("");
 
     if (!email || !password) {
       setError("Please fill in all fields.");
@@ -71,6 +77,9 @@ function LoginPageContent() {
         const explicitRedirect = searchParams.get("redirect");
         router.replace(explicitRedirect || defaultRedirect);
         return;
+      }
+      if (result.code === "EMAIL_NOT_VERIFIED") {
+        setUnverifiedEmail(result.email || email.trim().toLowerCase());
       }
       setError(result.error || "Invalid email or password.");
       setSubmitting(false);
@@ -181,9 +190,23 @@ function LoginPageContent() {
                 </p>
               </div>
 
-              {error && (
+              {justVerified && !visibleError && (
+                <div className="mb-4 rounded-2xl border border-light-brown/45 bg-light-brown/15 px-4 py-3 text-center font-paragraph text-sm text-dark-brown">
+                  Email verified! Sign in with your password to continue.
+                </div>
+              )}
+
+              {visibleError && (
                 <div className="mb-4 rounded-2xl border border-red-brown/25 bg-red-brown/10 px-4 py-3 text-center font-paragraph text-sm text-red-brown">
-                  {error}
+                  <p>{visibleError}</p>
+                  {unverifiedEmail && (
+                    <Link
+                      href={`/register?verify=${encodeURIComponent(unverifiedEmail)}${redirect !== "/" ? `&redirect=${encodeURIComponent(redirect)}` : ""}`}
+                      className="mt-2 inline-block font-bold text-dark-brown underline decoration-light-brown/80 underline-offset-4 hover:text-mid-brown"
+                    >
+                      Enter 6-digit verification code →
+                    </Link>
+                  )}
                 </div>
               )}
 

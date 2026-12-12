@@ -3,12 +3,13 @@
 AllowAny endpoints (e.g. order create) otherwise fail when the browser still
 sends an expired Bearer token — DRF raises AuthenticationFailed before the view.
 """
-from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework.exceptions import AuthenticationFailed
 
+from .login_sessions import SessionJWTAuthentication
 
-class OptionalJWTAuthentication(JWTAuthentication):
+
+class OptionalJWTAuthentication(SessionJWTAuthentication):
     def authenticate(self, request):
         header = self.get_header(request)
         if header is None:

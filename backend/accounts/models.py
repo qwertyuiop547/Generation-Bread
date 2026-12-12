@@ -71,6 +71,12 @@ class CustomUser(AbstractUser):
         return f"{self.email} ({self.role})"
 
 
+class ActiveLoginSession(models.Model):
+    user = models.OneToOneField(CustomUser, primary_key=True, on_delete=models.CASCADE)
+    session_key = models.CharField(max_length=32)
+    expires_at = models.DateTimeField()
+
+
 class Order(models.Model):
     if TYPE_CHECKING:
         items: Any

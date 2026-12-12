@@ -26,7 +26,7 @@ import CustomerAiStudio, {
   CUSTOMER_AI_FEATURES,
   type CustomerAiFeatureId,
 } from "@/components/CustomerAiStudio";
-import { CameraIcon, CloseIcon, DownloadIcon, StarIcon } from "@/components/MiniIcons";
+import { CameraIcon, CloseIcon, DownloadIcon, SparkIcon, StarIcon } from "@/components/MiniIcons";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -1587,6 +1587,61 @@ export default function DashboardPage() {
                     </p>
                   </div>
                 )}
+              </div>
+            </section>
+
+            {/* Customer AI Concierge */}
+            <section className="dashboard-stagger-item mb-8 md:mb-10">
+              <div className="rounded-3xl bg-gradient-to-r from-[#FAF3E8] via-white/80 to-[#F5E6D3] p-4 sm:p-5 border border-dark-brown/15 shadow-sm text-left">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3.5 pb-3 border-b border-dark-brown/10">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-2xl bg-dark-brown text-milk text-sm shadow-xs shrink-0">
+                      <SparkIcon size={14} className="text-milk" />
+                    </span>
+                    <div>
+                      <h3 className="text-sm sm:text-base font-bold uppercase tracking-tight text-dark-brown flex items-center gap-2">
+                        <span>Customer AI Concierge</span>
+                        <span className="text-[10px] bg-light-brown text-dark-brown px-2 py-0.5 rounded-full font-mono">
+                          Captions
+                        </span>
+                      </h3>
+                      <p className="font-paragraph text-xs text-dark-brown/65">
+                        Generate IG and TikTok captions for the bakes and drinks you order.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openAiStudio("caption", orders[0]?.items.map((i) => i.name))}
+                    className="self-start sm:self-auto rounded-full bg-dark-brown hover:bg-dark-brown-hover text-milk px-4 py-2 text-xs font-bold uppercase tracking-wider shadow-sm transition-all flex items-center gap-1.5 shrink-0"
+                  >
+                    <span>Launch AI Suite</span>
+                    <span>→</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-2.5">
+                  {CUSTOMER_AI_FEATURES.map((feat) => (
+                    <button
+                      key={feat.id}
+                      type="button"
+                      onClick={() => openAiStudio(feat.id, orders[0]?.items.map((i) => i.name))}
+                      className="group rounded-2xl bg-white/90 hover:bg-dark-brown border border-dark-brown/10 px-4 py-3 text-left transition-all duration-300 hover:shadow-md hover:-translate-y-0.5 flex items-center gap-3 min-w-[200px]"
+                    >
+                      <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-dark-brown/5 group-hover:bg-white/15 shrink-0">
+                        <CameraIcon size={16} className="text-dark-brown group-hover:text-milk" />
+                      </span>
+                      <div className="min-w-0">
+                        <span className="block text-xs font-bold uppercase tracking-tight text-dark-brown group-hover:text-milk leading-tight">
+                          {feat.shortTitle}
+                        </span>
+                        <span className="block text-[10px] font-paragraph text-mid-brown group-hover:text-light-brown mt-0.5">
+                          {feat.badge}
+                        </span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
               </div>
             </section>
 

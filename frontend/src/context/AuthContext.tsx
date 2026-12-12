@@ -1,8 +1,11 @@
 "use client";
 
 import React, { createContext, useContext, useState, useEffect, ReactNode } from "react";
-import { useSession } from "next-auth/react";
-import { authFetch, refreshAccessTokenShared, subscribeAuthTokens } from "@/lib/authFetch";
+import { signOut, useSession } from "next-auth/react";
+import { useRouter } from "next/navigation";
+import LoginSessionWarning from "@/components/LoginSessionWarning";
+import { authFetch, getRefreshToken, refreshAccessTokenShared, subscribeAuthTokens } from "@/lib/authFetch";
+import { clearAuthStorage, releaseLoginSession } from "@/lib/logoutTransition";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -14,7 +17,23 @@ export interface User {
   provider?: "local" | "google";
 }
 
-export type AuthResult = { ok: true } | { ok: false; error: string };
+export type AuthResult =
+  | { ok: true }
+  | { ok: false; error: string; code?: string; email?: string };
+
+export type RegisterResult =
+  | {
+      ok: true;
+      requiresVerification: true;
+      email: string;
+      message?: string;
+      demoCode?: string;
+    }
+  | { ok: false; error: string };
+
+export type ResendCodeResult =
+  | { ok: true; message?: string; demoCode?: string }
+  | { ok: false; error: string };
 
 interface AuthContextType {
   user: User | null;
@@ -25,7 +44,9 @@ interface AuthContextType {
   isAdmin: boolean;
   isStaff: boolean;
   login: (email: string, password: string) => Promise<AuthResult>;
-  register: (name: string, email: string, password: string) => Promise<AuthResult>;
+  register: (name: string, email: string, password: string) => Promise<RegisterResult>;
+  verifyEmailCode: (email: string, code: string, password?: string) => Promise<AuthResult>;
+  resendVerificationCode: (email: string) => Promise<ResendCodeResult>;
   logout: () => void;
   updateUser: (updates: Partial<Pick<User, "name" | "image">>) => void;
   changePassword: (currentPassword: string, newPassword: string) => boolean;
@@ -43,6 +64,8 @@ const AuthContext = createContext<AuthContextType>({
   isStaff: false,
   login: async () => ({ ok: false, error: "Not ready." }),
   register: async () => ({ ok: false, error: "Not ready." }),
+  verifyEmailCode: async () => ({ ok: false, error: "Not ready." }),
+  resendVerificationCode: async () => ({ ok: false, error: "Not ready." }),
   logout: () => {},
   updateUser: () => {},
   changePassword: () => false,
@@ -51,6 +74,17 @@ const AuthContext = createContext<AuthContextType>({
 });
 
 export const useAuth = () => useContext(AuthContext);
+
+let googleExchange: Promise<Response> | null = null;
+
+function exchangeGoogleSession() {
+  if (!googleExchange) {
+    googleExchange = fetch("/api/auth/django-jwt", { method: "POST" }).finally(() => {
+      googleExchange = null;
+    });
+  }
+  return googleExchange.then((response) => response.clone());
+}
 
 function rememberLocalUser(entry: {
   name: string;
@@ -117,74 +151,46 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState<string | null>(null);
-  const [mounted, setMounted] = useState(false);
-  const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const [showSessionWarning, setShowSessionWarning] = useState(false);
+  const [googleExchangeFinished, setGoogleExchangeFinished] = useState(false);
   const { data: session, status } = useSession();
   const [localResolved, setLocalResolved] = useState(false);
+  const router = useRouter();
+  const googleEmail = session?.user?.email;
+  const googleName = session?.user?.name;
+  const googleImage = session?.user?.image;
+  const needsGoogleExchange = status === "authenticated" && !!googleEmail && !accessToken && !googleExchangeFinished;
+  const isAuthLoading = !localResolved || (!accessToken && (status === "loading" || needsGoogleExchange));
 
   useEffect(() => {
-    setMounted(true);
     let cancelled = false;
 
-    const clearStoredSession = () => {
-      localStorage.removeItem("spylt_access_token");
-      localStorage.removeItem("spylt_refresh_token");
-      localStorage.removeItem("spylt_user");
-    };
-
-    const restoreStoredSession = () => {
-      const storedAccess = localStorage.getItem("spylt_access_token");
-      const storedRefresh = localStorage.getItem("spylt_refresh_token");
-      const storedUser = localStorage.getItem("spylt_user");
-      if (!storedAccess || !storedRefresh || !storedUser) return;
+    const restoreStoredSession = async () => {
       try {
-        setAccessToken(storedAccess);
-        setRefreshToken(storedRefresh);
+        const storedUser = localStorage.getItem("spylt_user");
+        if (!storedUser || !getRefreshToken()) return;
+
+        const response = await authFetch(`${API_BASE_URL}/api/auth/me/`, { cache: "no-store" });
+        if (cancelled) return;
+        if (response.status === 401) {
+          if (getRefreshToken()) return;
+          clearAuthStorage();
+          await signOut({ redirect: false }).catch(() => {});
+          return;
+        }
+        if (!response.ok) return;
+
+        setAccessToken(localStorage.getItem("spylt_access_token"));
+        setRefreshToken(getRefreshToken());
         setUser(JSON.parse(storedUser));
       } catch {
-        clearStoredSession();
+        // Keep the browser signed out until its session can be validated.
+      } finally {
+        if (!cancelled) setLocalResolved(true);
       }
     };
 
-    const boot = async () => {
-      const hadSession = Boolean(
-        localStorage.getItem("spylt_access_token") && localStorage.getItem("spylt_user")
-      );
-      const previousBoot = localStorage.getItem("spylt_server_boot");
-      let bootId = "";
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/health/`, { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          bootId = typeof data?.boot_id === "string" ? data.boot_id : "";
-        }
-      } catch {
-        bootId = "";
-      }
-      if (cancelled) return;
-
-      const serverRestarted = Boolean(bootId && previousBoot && previousBoot !== bootId);
-      const firstBootWithOldSession = Boolean(bootId && !previousBoot && hadSession);
-      if (serverRestarted || firstBootWithOldSession) {
-        clearStoredSession();
-        if (bootId) localStorage.setItem("spylt_server_boot", bootId);
-        setAccessToken(null);
-        setRefreshToken(null);
-        setUser(null);
-        setLocalResolved(true);
-        const path = window.location.pathname;
-        if (path !== "/login" && path !== "/register") {
-          window.location.replace("/login");
-        }
-        return;
-      }
-
-      if (bootId) localStorage.setItem("spylt_server_boot", bootId);
-      restoreStoredSession();
-      setLocalResolved(true);
-    };
-
-    void boot();
+    void restoreStoredSession();
     return () => {
       cancelled = true;
     };
@@ -195,108 +201,58 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     return subscribeAuthTokens((access, refresh) => {
       setAccessToken(access);
       setRefreshToken(refresh);
+      if (!access && !refresh && localStorage.getItem("spylt_user")) {
+        clearAuthStorage();
+        setUser(null);
+        setGoogleExchangeFinished(true);
+        void signOut({ redirect: false }).catch(() => {});
+      }
     });
   }, []);
 
-  // Sync Google OAuth session → local user state and handle loading
+  // A Google identity becomes an app session only after Django grants the slot.
   useEffect(() => {
-    if (!localResolved) return;
-
-    const hasLocalJwt =
-      !!(accessToken && user) ||
-      !!(
-        typeof window !== "undefined" &&
-        localStorage.getItem("spylt_access_token") &&
-        localStorage.getItem("spylt_user")
-      );
-
-    // Don't block the app on NextAuth when email/password JWT is already ready.
-    if (status === "loading" && !hasLocalJwt) {
-      setIsAuthLoading(true);
-      return;
-    }
-
-    setIsAuthLoading(false);
-
-    // Never override an existing email/password session with Google.
-    if (user?.provider === "local" && accessToken) return;
-
-    if (status === "authenticated" && session?.user && !user) {
-      const googleUser: User = {
-        name: session.user.name || "Google User",
-        email: session.user.email || "",
-        role: "user",
-        image: session.user.image || undefined,
-        provider: "google",
-      };
-
-      const usersRaw = localStorage.getItem("spylt_users") || "[]";
-      const users = JSON.parse(usersRaw);
-      const existing = users.find((u: { email: string }) => u.email === googleUser.email);
-      if (existing?.role === "admin") {
-        googleUser.role = "admin";
-      }
-
-      if (!existing) {
-        users.push({
-          name: googleUser.name,
-          email: googleUser.email,
-          password: "",
-          role: "user",
-          provider: "google",
-        });
-        localStorage.setItem("spylt_users", JSON.stringify(users));
-      }
-
-      setUser(googleUser);
-      localStorage.setItem("spylt_user", JSON.stringify(googleUser));
-    }
-  }, [status, session, user, localResolved, accessToken]);
-
-  // Mint Django JWTs for Google NextAuth sessions (needed for cart/orders API).
-  useEffect(() => {
-    if (!localResolved || status !== "authenticated" || !session?.user?.email) {
-      return;
-    }
-    if (user?.provider === "local") return;
-    if (accessToken || localStorage.getItem("spylt_access_token")) {
-      return;
-    }
-
+    if (!localResolved || !needsGoogleExchange) return;
     let cancelled = false;
 
     const exchangeGoogleJwt = async () => {
+      let conflict = false;
       try {
-        const res = await fetch("/api/auth/django-jwt", { method: "POST" });
-        if (!res.ok || cancelled) return;
-
+        const res = await exchangeGoogleSession();
         const data = await res.json();
-        if (!data.access || !data.refresh || cancelled) return;
-
-        setAccessToken(data.access);
-        setRefreshToken(data.refresh);
-        localStorage.setItem("spylt_access_token", data.access);
-        localStorage.setItem("spylt_refresh_token", data.refresh);
-
-        const userData: User = {
-          name: data.user?.name || session.user?.name || "Google User",
-          email: data.user?.email || session.user?.email || "",
-          role: (data.user?.role as User["role"]) || "user",
-          image: session.user?.image || undefined,
-          provider: "google",
-        };
-        setUser(userData);
-        localStorage.setItem("spylt_user", JSON.stringify(userData));
+        if (cancelled) return;
+        if (res.ok && data.access && data.refresh) {
+          const userData: User = {
+            name: data.user?.name || googleName || "Google User",
+            email: data.user?.email || googleEmail || "",
+            role: data.user?.role || "user",
+            image: googleImage || undefined,
+            provider: "google",
+          };
+          localStorage.setItem("spylt_access_token", data.access);
+          localStorage.setItem("spylt_refresh_token", data.refresh);
+          localStorage.setItem("spylt_user", JSON.stringify(userData));
+          setAccessToken(data.access);
+          setRefreshToken(data.refresh);
+          setUser(userData);
+          return;
+        }
+        conflict = res.status === 409 && data.code === "ACCOUNT_ALREADY_SIGNED_IN";
       } catch {
-        /* Cart/orders stay local until bridge succeeds on a later retry. */
+        // Return to sign-in when the session exchange cannot finish.
       }
+      if (cancelled) return;
+      setGoogleExchangeFinished(true);
+      if (conflict) setShowSessionWarning(true);
+      router.replace(conflict ? "/login" : "/login?error=GoogleSession");
+      await signOut({ redirect: false }).catch(() => {});
     };
 
     void exchangeGoogleJwt();
     return () => {
       cancelled = true;
     };
-  }, [status, session, localResolved, accessToken, user?.provider]);
+  }, [localResolved, needsGoogleExchange, googleEmail, googleName, googleImage, router]);
 
   const applyJwtSession = (data: {
     access: string;
@@ -317,6 +273,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     localStorage.setItem("spylt_access_token", data.access);
     localStorage.setItem("spylt_refresh_token", data.refresh);
     localStorage.setItem("spylt_user", JSON.stringify(userData));
+    setShowSessionWarning(false);
   };
 
   const jwtLoginRequest = async (email: string, password: string) => {
@@ -325,6 +282,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
+    if (res.status === 409) setShowSessionWarning(true);
     return res;
   };
 
@@ -351,16 +309,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     return false;
   };
 
-  const register = async (name: string, email: string, password: string): Promise<AuthResult> => {
+  const register = async (name: string, email: string, password: string): Promise<RegisterResult> => {
     try {
       if (password.length < 10) {
         return { ok: false, error: "Password must be at least 10 characters." };
       }
 
+      const normalizedEmail = email.trim().toLowerCase();
       const res = await fetch(`${API_BASE_URL}/api/auth/register/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, password }),
+        body: JSON.stringify({ name: name.trim(), email: normalizedEmail, password }),
       });
 
       if (!res.ok) {
@@ -371,34 +330,100 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }
 
       const data = await res.json().catch(() => ({}));
-      if (data.demo_code) {
-        await fetch(`${API_BASE_URL}/api/auth/verify-email/`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, code: data.demo_code }),
-        });
-      }
+      return {
+        ok: true,
+        requiresVerification: true,
+        email: data.email || normalizedEmail,
+        message: data.message,
+        demoCode: data.demo_code,
+      };
+    } catch {
+      return {
+        ok: false,
+        error:
+          "Unable to reach the server. Check your connection, wait a few seconds if the API is waking up, then try again.",
+      };
+    }
+  };
 
-      const loginRes = await jwtLoginRequest(email, password);
-      if (!loginRes.ok) {
+  const verifyEmailCode = async (
+    email: string,
+    code: string,
+    password?: string
+  ): Promise<AuthResult> => {
+    try {
+      const normalizedEmail = email.trim().toLowerCase();
+      const res = await fetch(`${API_BASE_URL}/api/auth/verify-email/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: normalizedEmail, code: code.trim() }),
+      });
+
+      if (!res.ok) {
         return {
           ok: false,
-          error: await parseErrorMessage(
-            loginRes,
-            "Account created, but sign-in failed. Try logging in."
-          ),
+          error: await parseErrorMessage(res, "Invalid or expired verification code."),
         };
       }
 
-      const loginData = await loginRes.json();
-      applyJwtSession(loginData);
-      rememberLocalUser({ name, email, password, role: loginData.user?.role, provider: "local" });
+      if (password) {
+        const loginRes = await jwtLoginRequest(normalizedEmail, password);
+        if (!loginRes.ok) {
+          return {
+            ok: false,
+            error: await parseErrorMessage(
+              loginRes,
+              "Email verified! Please sign in with your password."
+            ),
+          };
+        }
+        const loginData = await loginRes.json();
+        applyJwtSession(loginData);
+        rememberLocalUser({
+          name: loginData.user?.name || normalizedEmail.split("@")[0] || "Customer",
+          email: normalizedEmail,
+          password,
+          role: loginData.user?.role,
+          provider: "local",
+        });
+      }
+
       return { ok: true };
     } catch {
       return {
         ok: false,
         error:
           "Unable to reach the server. Check your connection, wait a few seconds if the API is waking up, then try again.",
+      };
+    }
+  };
+
+  const resendVerificationCode = async (email: string): Promise<ResendCodeResult> => {
+    try {
+      const normalizedEmail = email.trim().toLowerCase();
+      const res = await fetch(`${API_BASE_URL}/api/auth/resend-code/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: normalizedEmail }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: data.error || "Could not resend verification code.",
+        };
+      }
+
+      return {
+        ok: true,
+        message: data.message,
+        demoCode: data.demo_code,
+      };
+    } catch {
+      return {
+        ok: false,
+        error: "Unable to reach the server. Please try again.",
       };
     }
   };
@@ -420,6 +445,20 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         return { ok: true };
       }
 
+      if (res.status === 403) {
+        const errData = await res.json().catch(() => ({}));
+        if (errData?.code === "EMAIL_NOT_VERIFIED") {
+          return {
+            ok: false,
+            error:
+              errData.error ||
+              "Please verify your email with the 6-digit code before signing in.",
+            code: "EMAIL_NOT_VERIFIED",
+            email: errData.email || email,
+          };
+        }
+      }
+
       if (res.status === 429) {
         return {
           ok: false,
@@ -427,6 +466,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             res,
             "Too many login attempts. Please wait a minute and try again."
           ),
+        };
+      }
+
+      if (res.status === 409) {
+        return {
+          ok: false,
+          error: await parseErrorMessage(res, "Your account is already signed in on another device or browser."),
+          code: "ACCOUNT_ALREADY_SIGNED_IN",
         };
       }
 
@@ -491,29 +538,19 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     return true;
   };
 
-  const logout = () => {
-    const refresh =
-      refreshToken ||
-      (typeof window !== "undefined" ? localStorage.getItem("spylt_refresh_token") : null);
-    if (refresh) {
-      fetch(`${API_BASE_URL}/api/auth/logout/`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh }),
-      }).catch(() => {});
-    }
+  const logout = async () => {
+    if ((await releaseLoginSession()) === false) return;
+    clearAuthStorage();
     setUser(null);
     setAccessToken(null);
     setRefreshToken(null);
-    localStorage.removeItem("spylt_user");
-    localStorage.removeItem("spylt_access_token");
-    localStorage.removeItem("spylt_refresh_token");
+    setShowSessionWarning(false);
+    setGoogleExchangeFinished(true);
+    await signOut({ redirect: false }).catch(() => {});
   };
 
   const refreshAccessToken = async (): Promise<boolean> => {
-    // Shared single-flight refresh; keep React state in sync with localStorage.
-    // Drop dead JWTs but keep the local user session so checkout can continue
-    // via email/AllowAny fallback instead of kicking them to login mid-order.
+    // Shared single-flight refresh keeps React state aligned with localStorage.
     return refreshAccessTokenShared((access, refresh) => {
       setAccessToken(access);
       setRefreshToken(refresh);
@@ -525,7 +562,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     return authFetch(url, options);
   };
 
-  if (!mounted) {
+  if (!localResolved) {
     return (
       <AuthContext.Provider
         value={{
@@ -538,6 +575,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           isStaff: false,
           login: async () => ({ ok: false, error: "Not ready." }),
           register: async () => ({ ok: false, error: "Not ready." }),
+          verifyEmailCode: async () => ({ ok: false, error: "Not ready." }),
+          resendVerificationCode: async () => ({ ok: false, error: "Not ready." }),
           logout: () => {},
           updateUser: () => {},
           changePassword: () => false,
@@ -556,12 +595,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         user,
         accessToken,
         refreshToken,
-        isLoggedIn: !!user,
+        isLoggedIn: !!user && !!accessToken,
         isAuthLoading,
         isAdmin: user?.role === "admin",
         isStaff: user?.role === "staff" || user?.role === "admin",
         login,
         register,
+        verifyEmailCode,
+        resendVerificationCode,
         logout,
         updateUser,
         changePassword,
@@ -570,6 +611,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       }}
     >
       {children}
+      {showSessionWarning && <LoginSessionWarning onClose={() => setShowSessionWarning(false)} />}
     </AuthContext.Provider>
   );
 };

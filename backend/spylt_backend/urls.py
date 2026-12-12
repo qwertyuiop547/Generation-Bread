@@ -10,16 +10,19 @@ from django.conf import settings
 from django.views.static import serve
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from accounts.login_sessions import SessionTokenObtainPairSerializer, SessionTokenRefreshSerializer
 from accounts.throttling import LoginScopedThrottle
 from accounts.views import health_view
 
 
 class ThrottledTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [LoginScopedThrottle]
+    serializer_class = SessionTokenObtainPairSerializer
 
 
 class ThrottledTokenRefreshView(TokenRefreshView):
     throttle_classes = [LoginScopedThrottle]
+    serializer_class = SessionTokenRefreshSerializer
 
 
 urlpatterns = [

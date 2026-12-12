@@ -1,5 +1,5 @@
-import { getToken } from "next-auth/jwt";
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
+import { auth } from "@/auth";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
@@ -7,11 +7,11 @@ const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8
  * Server-only bridge: NextAuth Google session → Django JWT.
  * Never expose AUTH_BRIDGE_SECRET / AUTH_SECRET to the browser.
  */
-export async function POST(req: NextRequest) {
-  const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
-  const token = await getToken({ req, secret });
+export async function POST() {
+  const session = await auth();
+  const user = session?.user;
 
-  if (!token?.email) {
+  if (!user?.email) {
     return NextResponse.json({ error: "Not signed in." }, { status: 401 });
   }
 
@@ -36,9 +36,9 @@ export async function POST(req: NextRequest) {
         "X-Auth-Bridge-Secret": bridgeSecret,
       },
       body: JSON.stringify({
-        email: token.email,
-        name: (token.name as string) || "",
-        image: (token.picture as string) || "",
+        email: user.email,
+        name: user.name || "",
+        image: user.image || "",
       }),
     });
 

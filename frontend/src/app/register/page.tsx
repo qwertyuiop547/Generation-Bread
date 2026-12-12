@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { useSearchParams } from "next/navigation";
@@ -15,17 +15,39 @@ const inputClass =
   "w-full rounded-2xl border border-light-brown/45 bg-milk px-4 py-3.5 font-paragraph text-base text-dark-brown outline-none transition-all placeholder:text-dark-brown/35 focus:border-light-brown focus:bg-milk focus:ring-2 focus:ring-light-brown/30 [color-scheme:light] autofill:shadow-[inset_0_0_0_1000px_var(--color-milk)]";
 
 function RegisterPageContent() {
+  const [step, setStep] = useState<"form" | "verify">("form");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [pendingPassword, setPendingPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [demoCode, setDemoCode] = useState("");
+  const [infoMessage, setInfoMessage] = useState("");
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [agreeTerms, setAgreeTerms] = useState(false);
   const [showLegalModal, setShowLegalModal] = useState(false);
   const [legalTab, setLegalTab] = useState<"terms" | "privacy">("terms");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const { register } = useAuth();
+  const { register, verifyEmailCode, resendVerificationCode } = useAuth();
   const searchParams = useSearchParams();
   const redirect = searchParams.get("redirect") || "/";
+  const verifyParam = searchParams.get("verify");
+
+  useEffect(() => {
+    if (verifyParam) {
+      setEmail(verifyParam.trim().toLowerCase());
+      setStep("verify");
+      setInfoMessage("Enter the 6-digit verification code sent to your email, or click Resend Code.");
+    }
+  }, [verifyParam]);
+
+  useEffect(() => {
+    if (resendCooldown > 0) {
+      const timer = window.setTimeout(() => setResendCooldown((c) => c - 1), 1000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [resendCooldown]);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,14 +72,72 @@ function RegisterPageContent() {
     try {
       const result = await register(name, email, password);
       if (result.ok) {
-        const explicitRedirect = searchParams.get("redirect");
-        window.location.href = explicitRedirect || "/dashboard";
+        setEmail(result.email);
+        setPendingPassword(password);
+        setCode("");
+        setDemoCode(result.demoCode || "");
+        setInfoMessage(
+          result.message || "We sent a 6-digit verification code to your email."
+        );
+        setResendCooldown(60);
+        setStep("verify");
+        setSubmitting(false);
       } else {
         setError(result.error || "Could not create account.");
         setSubmitting(false);
       }
     } catch {
       setError("Something went wrong. Please try again.");
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+
+    const cleanCode = code.trim();
+    if (cleanCode.length !== 6) {
+      setError("Please enter the 6-digit verification code.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const result = await verifyEmailCode(email, cleanCode, pendingPassword || undefined);
+      if (result.ok) {
+        const explicitRedirect = searchParams.get("redirect");
+        if (pendingPassword) {
+          window.location.href = explicitRedirect || "/dashboard";
+        } else {
+          window.location.href = `/login?verified=1${explicitRedirect ? `&redirect=${encodeURIComponent(explicitRedirect)}` : ""}`;
+        }
+      } else {
+        setError(result.error || "Invalid or expired verification code.");
+        setSubmitting(false);
+      }
+    } catch {
+      setError("Something went wrong. Please try again.");
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendCode = async () => {
+    if (resendCooldown > 0 || submitting || !email) return;
+    setError("");
+    setSubmitting(true);
+    try {
+      const res = await resendVerificationCode(email);
+      if (res.ok) {
+        setDemoCode(res.demoCode || "");
+        setInfoMessage(res.message || "A new 6-digit verification code has been sent.");
+        setResendCooldown(60);
+      } else {
+        setError(res.error || "Could not resend verification code.");
+      }
+    } catch {
+      setError("Something went wrong. Please try again.");
+    } finally {
       setSubmitting(false);
     }
   };
@@ -150,14 +230,18 @@ function RegisterPageContent() {
               <div className="mx-auto flex w-full max-w-[26rem] flex-1 flex-col justify-center lg:py-6">
                 <div className="mb-6 animate-[fadeUp_0.55s_ease-out_both] sm:mb-8">
                   <p className="mb-2 font-paragraph text-[0.65rem] uppercase tracking-[0.35em] text-dark-brown/45 sm:mb-3 sm:text-[0.7rem]">
-                    New here
+                    {step === "verify" ? "Email Verification" : "New here"}
                   </p>
                   <h1 className="text-[clamp(2.1rem,8vw,3.4rem)] font-bold uppercase leading-[0.92] tracking-[-0.03em] text-dark-brown">
-                    Get
-                    <span className="block text-mid-brown">Started</span>
+                    {step === "verify" ? "Verify" : "Get"}
+                    <span className="block text-mid-brown">
+                      {step === "verify" ? "Your Email" : "Started"}
+                    </span>
                   </h1>
                   <p className="mt-2.5 font-paragraph text-sm text-dark-brown/60 sm:mt-3 sm:text-base">
-                    Create your account today.
+                    {step === "verify"
+                      ? `Enter the 6-digit verification code for ${email}.`
+                      : "Create your account today."}
                   </p>
                 </div>
 
@@ -167,6 +251,88 @@ function RegisterPageContent() {
                   </div>
                 )}
 
+                {step === "verify" ? (
+                  <form onSubmit={handleVerifyCode} className="flex flex-col gap-4 sm:gap-5 animate-[fadeUp_0.55s_ease-out_both]">
+                    {infoMessage && (
+                      <div className="rounded-2xl border border-light-brown/40 bg-light-brown/10 px-4 py-3 text-center font-paragraph text-xs sm:text-sm text-dark-brown/80">
+                        {infoMessage}
+                      </div>
+                    )}
+
+                    {demoCode && (
+                      <div className="rounded-2xl border border-light-brown/50 bg-milk px-4 py-3.5 text-center font-paragraph text-xs sm:text-sm text-dark-brown shadow-sm">
+                        <span className="font-semibold text-dark-brown/75">Verification Code (Demo Host):</span>{" "}
+                        <code className="ml-1 rounded-lg bg-dark-brown px-2.5 py-1 font-mono text-sm font-bold tracking-[0.2em] text-milk">
+                          {demoCode}
+                        </code>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-1.5">
+                      <label htmlFor="verify-code" className="font-paragraph text-sm font-semibold text-dark-brown">
+                        6-Digit Verification Code
+                      </label>
+                      <input
+                        id="verify-code"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        autoFocus
+                        value={code}
+                        onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                        placeholder="000000"
+                        disabled={submitting}
+                        className={`${inputClass} text-center font-mono text-2xl font-bold tracking-[0.4em]`}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => {
+                          setStep("form");
+                          setError("");
+                          setCode("");
+                          setDemoCode("");
+                          setPendingPassword("");
+                        }}
+                        className="font-paragraph text-xs sm:text-sm font-semibold text-dark-brown/70 transition-colors hover:text-dark-brown cursor-pointer disabled:opacity-50"
+                      >
+                        ← Use a different email
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={resendCooldown > 0 || submitting}
+                        onClick={handleResendCode}
+                        className="font-paragraph text-xs sm:text-sm font-semibold text-mid-brown transition-colors hover:text-dark-brown cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : "Resend Code"}
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="mt-1 flex w-full items-center justify-center gap-2 rounded-full bg-light-brown py-3.5 text-base font-bold uppercase tracking-wide text-dark-brown shadow-[0_8px_24px_rgba(227,164,88,0.35)] transition-all active:scale-[0.98] hover:bg-mid-brown hover:text-milk sm:py-4 sm:text-lg disabled:cursor-not-allowed disabled:opacity-70"
+                    >
+                      {submitting ? (
+                        <>
+                          <svg className="size-5 animate-spin text-dark-brown" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+                          </svg>
+                          <span>Verifying…</span>
+                        </>
+                      ) : (
+                        "Verify & Proceed"
+                      )}
+                    </button>
+                  </form>
+                ) : (
+                  <>
                 <form onSubmit={handleRegister} className="flex flex-col gap-4 sm:gap-5 animate-[fadeUp_0.65s_ease-out_0.06s_both]">
                   <div className="flex flex-col gap-1.5">
                     <label htmlFor="register-name" className="font-paragraph text-sm font-semibold text-dark-brown">
@@ -297,6 +463,8 @@ function RegisterPageContent() {
                     Sign In
                   </Link>
                 </p>
+                  </>
+                )}
               </div>
             </div>
           </main>

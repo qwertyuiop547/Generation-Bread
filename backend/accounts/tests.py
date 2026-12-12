@@ -1,8 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+from unittest.mock import patch
+
+from django.db import close_old_connections, connection
+from django.test import TransactionTestCase, skipUnlessDBFeature
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import CustomUser, Order
+from .login_sessions import AccountAlreadySignedIn, issue_login_tokens
+from .models import ActiveLoginSession, CustomUser, Order
 
 
 class CartApiTests(APITestCase):
@@ -318,4 +327,125 @@ class GoogleAuthBridgeTests(APITestCase):
             )
 
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
+class SingleLoginSessionTests(APITestCase):
+    login_url = '/api/auth/jwt/login/'
+
+    def setUp(self):
+        self.email = 'session-warning@test.com'
+        self.password = 'session-warning-password'
+        self.user = CustomUser.objects.create_user(
+            username=self.email,
+            email=self.email,
+            password=self.password,
+            is_email_verified=True,
+        )
+
+    def sign_in(self, password=None):
+        return self.client.post(self.login_url, {
+            'email': self.email,
+            'password': self.password if password is None else password,
+        }, format='json')
+
+    def test_second_login_is_blocked_after_credentials_are_verified(self):
+        first_login = self.sign_in()
+        self.assertEqual(first_login.status_code, status.HTTP_200_OK)
+
+        failed_login = self.sign_in(password='wrong-password')
+        self.assertEqual(failed_login.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertNotEqual(failed_login.data.get('code'), 'ACCOUNT_ALREADY_SIGNED_IN')
+
+        second_browser = self.sign_in()
+        self.assertEqual(second_browser.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(second_browser.data['code'], 'ACCOUNT_ALREADY_SIGNED_IN')
+        self.assertNotIn('access', second_browser.data)
+        self.assertNotIn('refresh', second_browser.data)
+
+    def test_logout_revokes_existing_tokens_and_allows_a_new_login(self):
+        first_browser = self.sign_in()
+        refreshed = self.client.post('/api/auth/token/refresh/', {
+            'refresh': first_browser.data['refresh'],
+        }, format='json')
+        self.assertEqual(refreshed.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.sign_in().status_code, status.HTTP_409_CONFLICT)
+
+        # Another tab can sign out with the refresh token from before rotation.
+        logged_out = self.client.post('/api/auth/logout/', {
+            'refresh': first_browser.data['refresh'],
+        }, format='json')
+        self.assertEqual(logged_out.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.sign_in().status_code, status.HTTP_200_OK)
+        old_access = self.client.get('/api/auth/me/', HTTP_AUTHORIZATION=f"Bearer {refreshed.data['access']}")
+        self.assertEqual(old_access.status_code, status.HTTP_401_UNAUTHORIZED)
+        old_refresh = self.client.post('/api/auth/token/refresh/', {'refresh': refreshed.data['refresh']}, format='json')
+        self.assertEqual(old_refresh.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.client.post('/api/auth/logout/', {'refresh': refreshed.data['refresh']}, format='json')
+        self.assertEqual(self.sign_in().status_code, status.HTTP_409_CONFLICT)
+
+    def test_google_sign_in_cannot_open_a_second_session(self):
+        self.sign_in()
+
+        with self.settings(AUTH_BRIDGE_SECRET='test-session-bridge-secret'):
+            response = self.client.post('/api/auth/google/', {
+                'email': self.email,
+                'name': 'Test User',
+            }, format='json', HTTP_X_AUTH_BRIDGE_SECRET='test-session-bridge-secret')
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertNotIn('access', response.data)
+
+    def test_legacy_login_endpoints_use_the_same_session_limit(self):
+        self.sign_in()
+        for url, identity in (('/api/auth/token/', 'username'), ('/api/auth/login/', 'email')):
+            response = self.client.post(url, {identity: self.email, 'password': self.password}, format='json')
+            self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+
+    def test_inactive_session_expires_and_legacy_tokens_cannot_bypass_the_limit(self):
+        legacy_token = RefreshToken.for_user(self.user)
+        old_access = self.client.get('/api/auth/me/', HTTP_AUTHORIZATION=f'Bearer {legacy_token.access_token}')
+        self.assertEqual(old_access.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.sign_in().status_code, status.HTTP_200_OK)
+        ActiveLoginSession.objects.filter(user=self.user).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.sign_in().status_code, status.HTTP_200_OK)
+
+    def test_reset_password_releases_the_session(self):
+        first_login = self.sign_in()
+        code = self.user.generate_verification_code()
+        reset = self.client.post('/api/auth/reset-password/', {
+            'email': self.email,
+            'code': code,
+            'new_password': 'new-session-warning-password',
+        }, format='json')
+        self.assertEqual(reset.status_code, status.HTTP_200_OK)
+        old_access = self.client.get('/api/auth/me/', HTTP_AUTHORIZATION=f"Bearer {first_login.data['access']}")
+        self.assertEqual(old_access.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.sign_in(password='new-session-warning-password').status_code, status.HTTP_200_OK)
+
+    def test_production_mail_failure_does_not_disclose_the_reset_code(self):
+        with self.settings(DEBUG=False), patch('accounts.views._send_auth_email', side_effect=OSError):
+            response = self.client.post('/api/auth/forgot-password/', {'email': self.email}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertNotIn('demo_code', response.data)
+
+
+class ConcurrentLoginTests(TransactionTestCase):
+    @skipUnlessDBFeature('has_select_for_update')
+    def test_two_simultaneous_sign_ins_only_issue_one_token_pair(self):
+        user = CustomUser.objects.create_user(username='simultaneous@test.com')
+        start = Barrier(2, timeout=10)
+
+        def attempt():
+            close_old_connections()
+            try:
+                start.wait()
+                issue_login_tokens(user)
+                return status.HTTP_200_OK
+            except AccountAlreadySignedIn:
+                return status.HTTP_409_CONFLICT
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertCountEqual(workers.map(lambda _: attempt(), range(2)), [200, 409])
 

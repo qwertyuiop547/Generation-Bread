@@ -18,12 +18,10 @@ import QueuePositionCard from "@/components/QueuePositionCard";
 import ProductLightbox from "@/components/ProductLightbox";
 import CroissantLogoIcon from "@/components/CroissantLogoIcon";
 import CustomerAiStudio, {
-  CUSTOMER_AI_FEATURES,
   type CustomerAiFeatureId,
 } from "@/components/CustomerAiStudio";
 import CravingNowCard from "@/components/CravingNowCard";
 import {
-  CameraIcon,
   CartIcon,
   CloseIcon,
   CupIcon,
@@ -179,6 +177,9 @@ export default function OrderPage() {
       if (tableParam) {
         setOrderType("Dine-In");
         setTableNumber(tableParam);
+      }
+      if (params.get("cart") === "open") {
+        setShowCart(true);
       }
     }
 
@@ -754,12 +755,12 @@ export default function OrderPage() {
         }
 
         const data = await response.json();
-        const mapped: CartItem[] = (data.items || []).map((item: { name: string; quantity: number; price: number }) => ({
+        const mapped: CartItem[] = (data.items || []).map((item: { name: string; quantity: number; price: number; notes?: string }) => ({
           lineId: makeCartLineId(),
           name: item.name,
           qty: item.quantity,
           price: Number(item.price),
-          notes: ""}));
+          notes: item.notes || ""}));
 
         if (!isCancelled) {
           // Never wipe a non-empty local cart with an empty backend cart (common after Google JWT arrives).
@@ -902,58 +903,6 @@ export default function OrderPage() {
             setShowCart(true);
           }}
         />
-
-        {/* Customer AI Suite Showcase Bar */}
-        <div className="mt-6 max-w-5xl mx-auto px-2">
-          <div className="rounded-3xl bg-gradient-to-r from-[#FAF3E8] via-white/80 to-[#F5E6D3] p-4 sm:p-5 border border-dark-brown/15 shadow-sm text-left">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3.5 pb-3 border-b border-dark-brown/10">
-              <div className="flex items-center gap-2.5">
-                <span className="flex h-8 w-8 items-center justify-center rounded-2xl bg-dark-brown text-milk text-sm shadow-xs shrink-0">
-                  <SparkIcon size={14} className="text-milk" />
-                </span>
-                <div>
-                  <h3 className="text-sm sm:text-base font-bold uppercase tracking-tight text-dark-brown flex items-center gap-2">
-                    <span>Customer AI Concierge</span>
-                    <span className="text-[10px] bg-light-brown text-dark-brown px-2 py-0.5 rounded-full font-mono">
-                      Captions
-                    </span>
-                  </h3>
-                  <p className="font-paragraph text-xs text-dark-brown/65">
-                    Generate IG and TikTok captions for the bakes and drinks you order.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => openAiFeature("caption")}
-                className="self-start sm:self-auto rounded-full bg-dark-brown hover:bg-dark-brown-hover text-milk px-4 py-2 text-xs font-bold uppercase tracking-wider shadow-sm transition-all flex items-center gap-1.5 shrink-0"
-              >
-                <span>Launch AI Suite</span>
-                <span>→</span>
-              </button>
-            </div>
-
-            {/* Quick 8-Feature Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
-              {CUSTOMER_AI_FEATURES.map((feat) => (
-                <button
-                  key={feat.id}
-                  type="button"
-                  onClick={() => openAiFeature(feat.id)}
-                  className="group rounded-2xl bg-white/90 hover:bg-dark-brown border border-dark-brown/10 p-2 text-center transition-all duration-300 hover:shadow-md hover:-translate-y-0.5 flex flex-col items-center justify-between min-h-[78px]"
-                >
-                  <CameraIcon size={16} className="mx-auto text-dark-brown group-hover:text-milk" />
-                  <span className="text-[11px] font-bold uppercase tracking-tight text-dark-brown group-hover:text-milk line-clamp-2 leading-tight">
-                    {feat.shortTitle}
-                  </span>
-                  <span className="text-[9px] font-paragraph text-mid-brown group-hover:text-light-brown mt-0.5">
-                    {feat.badge}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
 
         {/* Category Filter Tabs & Search Bar */}
         <div className="mt-8 max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">

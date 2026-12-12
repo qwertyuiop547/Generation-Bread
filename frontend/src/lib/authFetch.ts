@@ -87,7 +87,9 @@ export async function refreshAccessTokenShared(
     return false;
   }
 
-  refreshInFlight = (async () => {
+  const requestRefresh = async () => {
+    // Another tab may have rotated this token before we obtained the lock.
+    if (getRefreshToken() !== refresh) return Boolean(getAccessToken());
     try {
       const res = await fetch(`${API_BASE_URL}/api/auth/token/refresh/`, {
         method: "POST",
@@ -95,7 +97,9 @@ export async function refreshAccessTokenShared(
         body: JSON.stringify({ refresh }),
       });
 
+      if (getRefreshToken() !== refresh) return Boolean(getAccessToken());
       if (!res.ok) {
+        if (res.status !== 401 && res.status !== 403) return false;
         localStorage.removeItem("spylt_access_token");
         localStorage.removeItem("spylt_refresh_token");
         onTokens?.(null, null);
@@ -104,6 +108,7 @@ export async function refreshAccessTokenShared(
       }
 
       const data = await res.json();
+      if (getRefreshToken() !== refresh) return Boolean(getAccessToken());
       localStorage.setItem("spylt_access_token", data.access);
       const nextRefresh = data.refresh || refresh;
       if (data.refresh) {
@@ -113,15 +118,15 @@ export async function refreshAccessTokenShared(
       notifyTokenListeners(data.access, nextRefresh);
       return true;
     } catch {
-      localStorage.removeItem("spylt_access_token");
-      localStorage.removeItem("spylt_refresh_token");
-      onTokens?.(null, null);
-      notifyTokenListeners(null, null);
       return false;
-    } finally {
-      refreshInFlight = null;
     }
-  })();
+  };
+
+  refreshInFlight = (
+    navigator.locks ? navigator.locks.request("gb-auth-refresh", requestRefresh) : requestRefresh()
+  ).finally(() => {
+    refreshInFlight = null;
+  });
 
   return refreshInFlight;
 }

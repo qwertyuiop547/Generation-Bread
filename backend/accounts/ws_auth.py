@@ -7,6 +7,7 @@ from django.contrib.auth.models import AnonymousUser
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
+from .login_sessions import SESSION_CLAIM, session_is_active
 from .models import CustomUser
 
 
@@ -17,9 +18,11 @@ def user_from_jwt(token: str):
     try:
         access = AccessToken(token)
         user_id = access.get("user_id")
-        return CustomUser.objects.get(id=user_id)
-    except (InvalidToken, TokenError, CustomUser.DoesNotExist, Exception):
+        if session_is_active(user_id, access.get(SESSION_CLAIM)):
+            return CustomUser.objects.get(id=user_id, is_active=True)
+    except (InvalidToken, TokenError, CustomUser.DoesNotExist):
         return AnonymousUser()
+    return AnonymousUser()
 
 
 class JwtAuthMiddleware(BaseMiddleware):
@@ -30,6 +33,7 @@ class JwtAuthMiddleware(BaseMiddleware):
         raw = query.get("token") or query.get("access_token") or [None]
         token = raw[0] if raw else None
         scope["user"] = await user_from_jwt(token)
+        scope["auth_token"] = token
         return await super().__call__(scope, receive, send)
 
 
