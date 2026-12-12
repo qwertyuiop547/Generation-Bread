@@ -16,6 +16,22 @@ const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8
 const inputClass =
   "w-full rounded-2xl border border-light-brown/45 bg-milk px-4 py-3.5 font-paragraph text-base text-dark-brown outline-none transition-all placeholder:text-dark-brown/35 focus:border-light-brown focus:bg-milk focus:ring-2 focus:ring-light-brown/30 [color-scheme:light] autofill:shadow-[inset_0_0_0_1000px_var(--color-milk)]";
 
+function getLoginReturnPath(redirect: string) {
+  if (!redirect.startsWith("/")) return null;
+
+  try {
+    const origin = window.location.origin;
+    const url = new URL(redirect, origin);
+    const pathname = url.pathname.replace(/\/+$/, "");
+    if (url.origin !== origin || !pathname || pathname === "/login" || url.pathname.startsWith("//")) {
+      return null;
+    }
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return null;
+  }
+}
+
 function LoginPageContent() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -25,10 +41,11 @@ function LoginPageContent() {
   const [unverifiedEmail, setUnverifiedEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [slowHint, setSlowHint] = useState(false);
-  const { login } = useAuth();
+  const { login, isLoggedIn, user } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const redirect = searchParams.get("redirect") || "/";
+  const role = user?.role;
   const justVerified = searchParams.get("verified") === "1";
   const visibleError = error || (searchParams.get("error") === "GoogleSession"
     ? "Google sign-in could not be completed. Please try again."
@@ -38,6 +55,12 @@ function LoginPageContent() {
   useEffect(() => {
     fetch(`${API_BASE_URL}/api/health/`, { cache: "no-store" }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    const dashboard = role === "admin" ? "/admin" : role === "staff" ? "/staff" : "/dashboard";
+    router.replace(getLoginReturnPath(redirect) ?? dashboard);
+  }, [isLoggedIn, redirect, role, router]);
 
   useEffect(() => {
     if (!submitting) {
@@ -61,23 +84,7 @@ function LoginPageContent() {
     setSubmitting(true);
     try {
       const result = await login(email, password);
-      if (result.ok) {
-        const stored = localStorage.getItem("spylt_user");
-        let defaultRedirect = "/dashboard";
-        if (stored) {
-          try {
-            const userData = JSON.parse(stored);
-            if (userData.role === "admin") defaultRedirect = "/admin";
-            else if (userData.role === "staff") defaultRedirect = "/staff";
-          } catch {
-            /* ignore */
-          }
-        }
-
-        const explicitRedirect = searchParams.get("redirect");
-        router.replace(explicitRedirect || defaultRedirect);
-        return;
-      }
+      if (result.ok) return;
       if (result.code === "EMAIL_NOT_VERIFIED") {
         setUnverifiedEmail(result.email || email.trim().toLowerCase());
       }
@@ -293,7 +300,9 @@ function LoginPageContent() {
               <button
                 type="button"
                 onClick={() => {
-                  void signIn("google", { callbackUrl: "/dashboard" });
+                  const returnPath = getLoginReturnPath(redirect);
+                  const callbackUrl = returnPath ? `/login?redirect=${encodeURIComponent(returnPath)}` : "/login";
+                  void signIn("google", { callbackUrl });
                 }}
                 className="flex w-full items-center justify-center gap-3 rounded-full border border-light-brown/40 bg-milk py-3.5 font-paragraph font-semibold text-dark-brown transition-all active:scale-[0.98] hover:border-dark-brown/25 hover:bg-white"
               >
