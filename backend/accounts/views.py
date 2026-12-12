@@ -41,6 +41,7 @@ from .throttling import (
     VerifyEmailRateThrottle,
     OrderCreateRateThrottle,
     PaymentRateThrottle,
+    ChatRateThrottle,
 )
 from .security import is_login_locked, record_login_failure, clear_login_failures
 from .sql_safety import normalize_email, normalize_text
@@ -3344,4 +3345,35 @@ def customer_ai_view(request):
     ]
     result = handle_customer_ai_request(feature, payload, menu_items)
     return Response(result)
+
+
+@api_view(['POST'])
+@authentication_classes([OptionalJWTAuthentication])
+@permission_classes([AllowAny])
+@throttle_classes([ChatRateThrottle])
+def customer_chat_view(request):
+    """Customer questions about the menu, hours, ordering, and wait. Grok answers on the server."""
+    from .grok_chat import ask_grok, sanitize_messages
+
+    history = sanitize_messages(request.data.get('messages'))
+    if history is None:
+        return Response(
+            {'error': 'Send a short question to start.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    user = request.user if getattr(request.user, 'is_authenticated', False) else None
+    try:
+        reply = ask_grok(history, user=user)
+    except RuntimeError as exc:
+        code = str(exc)
+        if code == 'missing_key':
+            return Response(
+                {'error': 'Chat is not set up yet.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(
+            {'error': 'The assistant is busy. Try again in a moment.'},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+    return Response({'reply': reply})
 

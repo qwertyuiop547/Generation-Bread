@@ -27,6 +27,10 @@ class PaymentRateThrottle(AnonRateThrottle):
     scope = "payment"
 
 
+class ChatRateThrottle(AnonRateThrottle):
+    scope = "chat"
+
+
 class VerifyEmailRateThrottle(AnonRateThrottle):
     scope = "resend_code"
 

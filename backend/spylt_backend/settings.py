@@ -273,6 +273,7 @@ REST_FRAMEWORK = {
         'resend_code': '10/hour',
         'order_create': '20/min',
         'payment': '30/min',
+        'chat': '20/min',
     },
 }
 

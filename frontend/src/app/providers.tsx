@@ -6,6 +6,7 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import SessionProvider from "@/components/SessionProvider";
 import OrderReadyAlertUI from "@/components/OrderReadyAlertUI";
 import OrderCompletedCelebration from "@/components/OrderCompletedCelebration";
+import CustomerChat from "@/components/CustomerChat";
 import { CustomerOrderReadyAlerts } from "@/hooks/useCustomerOrderReadyAlerts";
 import { ReactNode } from "react";
 import "./suppress-dev-noise";
@@ -19,6 +20,7 @@ export default function Providers({ children }: { children: ReactNode }) {
             <CustomerOrderReadyAlerts />
             <OrderReadyAlertUI />
             <OrderCompletedCelebration />
+            <CustomerChat />
             {children}
           </LanguageProvider>
         </AuthProvider>

@@ -71,4 +71,5 @@ urlpatterns = [
     path('admin/cancel-overdue-scheduled/', views.cancel_overdue_scheduled_orders_view, name='admin-cancel-overdue-scheduled'),
     path('admin/activity-feed/', views.staff_activity_feed_view, name='admin-activity-feed'),
     path('ai/customer/', views.customer_ai_view, name='customer-ai'),
+    path('ai/chat/', views.customer_chat_view, name='customer-chat'),
 ]
