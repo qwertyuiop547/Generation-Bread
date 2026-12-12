@@ -68,6 +68,7 @@ export const translations: Translations = {
   "Scan QR": { EN: "Scan QR", FIL: "I-scan ang QR" },
   "Scan table QR to order quickly": { EN: "Scan table QR to order quickly", FIL: "I-scan ang QR ng mesa para mabilis umorder" },
   "Recent Orders": { EN: "Recent Orders", FIL: "Mga Nakaraang Order" },
+  "Best Seller": { EN: "Best Seller", FIL: "Pinakamabenta" },
   "View All": { EN: "View All", FIL: "Tignan Lahat" },
   "Your Recent Orders": { EN: "Your Recent Orders", FIL: "Ang Iyong Mga Nakaraang Order" },
   

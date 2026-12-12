@@ -30,6 +30,11 @@ import { CameraIcon, CloseIcon, DownloadIcon, SparkIcon, StarIcon } from "@/comp
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
 
+interface BestSeller {
+  name: string;
+  image_url: string | null;
+}
+
 interface OrderItem {
   name: string;
   price: number;
@@ -94,12 +99,27 @@ export default function DashboardPage() {
   const [aiStudioFeature, setAiStudioFeature] = useState<CustomerAiFeatureId>("caption");
   const [aiActiveItems, setAiActiveItems] = useState<string[]>([]);
   const [menuItems, setMenuItems] = useState<any[]>([]);
+  const [bestSeller, setBestSeller] = useState<BestSeller | null>(null);
 
   useEffect(() => {
     try {
       const local = localStorage.getItem("spylt_menu");
       if (local) setMenuItems(JSON.parse(local));
     } catch {}
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_BASE_URL}/api/auth/menu/featured/`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const { item } = (await response.json()) as { item: BestSeller | null };
+        setBestSeller(item);
+      })
+      .catch(() => {
+        // The featured card can still show the default product.
+      });
+    return () => controller.abort();
   }, []);
 
   const openAiStudio = (feature: CustomerAiFeatureId, items?: string[]) => {
@@ -523,36 +543,9 @@ export default function DashboardPage() {
 
   const mostOrderedDrink = topDrinks.length > 0 ? topDrinks[0].name : null;
 
-  // The item to display in the dashboard hero image card:
-  // If the user has orders, show their #1 most ordered item (or most recent item), along with its count
-  const featuredItem = React.useMemo(() => {
-    if (orders.length === 0) {
-      return {
-        name: "Ube Cheese Pandesal",
-        count: 0,
-        image: "/images/generation-bread-ube-cheese-pandesal.png",
-        isDefault: true,
-      };
-    }
-    const top = topDrinks[0];
-    if (top && top.count > 0) {
-      return {
-        name: top.name,
-        count: top.count,
-        image: getMenuItemImage(top.name),
-        isDefault: false,
-      };
-    }
-    const recentOrder = orders[0];
-    const recentItem = recentOrder?.items[0];
-    const recentName = recentItem ? (recentItem.name.split("(")[0].trim() || recentItem.name) : "Ube Cheese Pandesal";
-    return {
-      name: recentName,
-      count: recentItem?.qty || 1,
-      image: getMenuItemImage(recentName),
-      isDefault: false,
-    };
-  }, [orders, topDrinks]);
+  const featuredItem = bestSeller
+    ? { name: bestSeller.name, image: getMenuItemImage(bestSeller.name, bestSeller.image_url) }
+    : { name: "Ube Cheese Pandesal", image: "/images/generation-bread-ube-cheese-pandesal.png" };
 
   const activeOrders = React.useMemo(
     () =>
@@ -1357,14 +1350,9 @@ export default function DashboardPage() {
                           "linear-gradient(160deg, rgba(246,235,224,0.1) 0%, transparent 40%, rgba(42,24,16,0.5) 100%)",
                       }}
                     />
-                    {/* Top Badge: Shows number of times ordered or tag */}
                     <div className="absolute top-3 left-3 flex items-center gap-1.5 rounded-full bg-dark-brown/90 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-milk backdrop-blur-md shadow-sm">
                       <span className="h-1.5 w-1.5 rounded-full bg-brand-gold animate-pulse" />
-                      {featuredItem.count > 1
-                        ? `Ordered ${featuredItem.count}×`
-                        : orders.length > 0
-                          ? (t("Recent Order") || "Recent Order")
-                          : (t("Featured") || "Featured")}
+                      {t(bestSeller ? "Best Seller" : "Featured")}
                     </div>
 
                     {/* Bottom Item Name bar */}

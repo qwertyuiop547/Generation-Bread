@@ -3,6 +3,7 @@ from datetime import timedelta
 from threading import Barrier
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.db import close_old_connections, connection
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.utils import timezone
@@ -11,7 +12,48 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .login_sessions import AccountAlreadySignedIn, issue_login_tokens
-from .models import ActiveLoginSession, CustomUser, Order
+from .models import ActiveLoginSession, CustomUser, MenuItem, Order, OrderItem
+from .views import FEATURED_MENU_CACHE_KEY
+
+
+class FeaturedMenuItemTests(APITestCase):
+    url = '/api/auth/menu/featured/'
+
+    def setUp(self):
+        cache.delete(FEATURED_MENU_CACHE_KEY)
+        self.addCleanup(cache.delete, FEATURED_MENU_CACHE_KEY)
+
+    def test_featured_item_uses_completed_sales_across_customers(self):
+        regular = CustomUser.objects.create(username='regular')
+        other_customer = CustomUser.objects.create(username='other')
+        new_customer = CustomUser.objects.create(username='new')
+        MenuItem.objects.create(name='House Matcha (Blend)', price=150)
+        MenuItem.objects.create(name='Ube Pandesal', price=65)
+        MenuItem.objects.create(name='Ube Pandesal (Seasonal)', price=80, is_hidden=True)
+
+        first_order = Order.objects.create(user=regular, status='completed', total_price=560)
+        second_order = Order.objects.create(user=other_customer, status='completed', total_price=450, is_archived=True)
+        cancelled_order = Order.objects.create(user=regular, status='cancelled', total_price=6500)
+        OrderItem.objects.bulk_create([
+            OrderItem(order=first_order, name='Ube Pandesal', quantity=4, price=65),
+            OrderItem(order=first_order, name='House Matcha (Blend) (Large, 75% Sugar)', quantity=2, price=150),
+            OrderItem(order=second_order, name='house matcha (blend)', quantity=3, price=150),
+            OrderItem(order=second_order, name='Ube Pandesal (Seasonal)', quantity=20, price=80),
+            OrderItem(order=cancelled_order, name='Ube Pandesal', quantity=100, price=65),
+        ])
+
+        for customer in (regular, new_customer):
+            with self.subTest(customer=customer.username):
+                self.client.force_authenticate(user=customer)
+                response = self.client.get(self.url)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data, {'item': {'name': 'House Matcha (Blend)', 'image_url': None}})
+
+    def test_no_completed_sales_returns_no_best_seller(self):
+        MenuItem.objects.create(name='Ube Pandesal', price=65)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, {'item': None})
 
 
 class CartApiTests(APITestCase):

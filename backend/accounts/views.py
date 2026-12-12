@@ -1,4 +1,5 @@
 # pyre-unsafe
+from collections import Counter
 import csv
 import json
 import logging
@@ -23,7 +24,7 @@ from django.http import HttpResponse
 from django.contrib.auth import authenticate, login
 from django.contrib.auth.hashers import make_password
 from django.db import connection, transaction
-from django.db.models import Count
+from django.db.models import Count, Sum
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from .models import ActiveLoginSession, CustomUser, Order, OrderItem, Cart, CartItem, MenuItem, ShiftLog, StaffActivity, AbsenceRequest, ShiftAssignment, OrderStatusLog
@@ -71,6 +72,7 @@ logger = logging.getLogger(__name__)
 
 VALID_ORDER_STATUSES = {'pending', 'preparing', 'ready', 'completed', 'cancelled'}
 MENU_CACHE_KEY = 'menu:public:v1'
+FEATURED_MENU_CACHE_KEY = 'menu:featured:v1'
 # New id every API process start, so a fresh run does not reuse the last browser login.
 SERVER_BOOT_ID = secrets.token_hex(16)
 
@@ -109,7 +111,7 @@ def health_view(request):
 
 
 def _bust_menu_cache():
-    cache.delete(MENU_CACHE_KEY)
+    cache.delete_many([MENU_CACHE_KEY, FEATURED_MENU_CACHE_KEY])
 
 
 @csrf_exempt
@@ -1588,6 +1590,46 @@ def menu_view(request):
     data = MenuItemSerializer(items, many=True, context={'request': request}).data
     cache.set(MENU_CACHE_KEY, data, ttl)
     return Response(data)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def featured_menu_item_view(request):
+    """Pick the visible menu item with the most units in completed orders."""
+    cached = cache.get(FEATURED_MENU_CACHE_KEY)
+    if cached is not None:
+        return Response(cached)
+
+    menu = {
+        item.name.strip().casefold(): item
+        for item in MenuItem.objects.filter(is_hidden=False).only('name').order_by('id')
+    }
+    sales = (
+        OrderItem.objects.filter(order__status='completed', quantity__gt=0)
+        .values('name')
+        .annotate(units=Sum('quantity'))
+        .values_list('name', 'units')
+    )
+    totals = Counter()
+    for name, units in sales.iterator():
+        name = name.strip().casefold()
+        # Existing checkout labels append drink customizations in parentheses.
+        if name not in menu:
+            base_name, _, options = name.rpartition(' (')
+            if options.endswith(')') and options.startswith(('small, ', 'medium, ', 'large, ')):
+                name = base_name
+        if name in menu:
+            totals[name] += units
+
+    result = {'item': None}
+    if totals:
+        winner = menu[min(totals, key=lambda name: (-totals[name], name))]
+        result['item'] = {
+            'name': winner.name,
+            'image_url': MenuItemSerializer(context={'request': request}).get_image_url(winner),
+        }
+    cache.set(FEATURED_MENU_CACHE_KEY, result, settings.MENU_CACHE_SECONDS)
+    return Response(result)
 
 
 @api_view(['GET', 'POST', 'PUT', 'DELETE'])
